@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl
 from aiohttp import web
 from telegram.error import TelegramError
 
-from market import FIELDS, MarketError, change_setting, minor_units, positive_int
+from market import FIELDS, MarketError, category_title, change_setting, minor_units, positive_int
 
 
 PUBLIC = Path(__file__).resolve().parent / "web"
@@ -140,12 +140,15 @@ class MiniEndpoints:
         ]
         selected = store.active()
         active = selected if selected in self.tracker.tokens and selected in labels else None
+        rules = store.get_rules(active) if active else None
+        category = rules["category"] if rules else "telegram"
         return {
             "active": active,
             "bot_username": getattr(self.bot, "username", None),
             "profiles": profiles,
-            "rules": store.get_rules(active) if active else None,
-            "offers": store.history(active, limit=30) if active else [],
+            "rules": rules,
+            "category_label": category_title(category),
+            "offers": store.history(active, limit=30, category=category) if active else [],
             "last_error": self.tracker.last_error.get(active, ""),
         }
 
@@ -188,6 +191,8 @@ class MiniEndpoints:
             raise ValueError("Формат одного из полей не поддерживается.")
 
         rules = self.tracker.store.get_rules(alias)
+        if body.get("category", rules["category"]) != rules["category"]:
+            raise ValueError("Категория изменилась в боте. Открой настройки заново.")
         order = ["countries", "origins", "sellers", "keywords", "price_min", "price_max",
                  "min_profit", "fee", "extra", "interval", "comparables", "alerts", "only_profitable"]
         incoming_min = minor_units(values.get("price_min"))

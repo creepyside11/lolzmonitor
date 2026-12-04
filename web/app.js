@@ -89,6 +89,9 @@ function rub(value, signed = false) {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   return `${signed && value > 0 ? "+" : ""}${number.format(value / 100)} ₽`;
 }
+function telegramCategory() {
+  return !data?.rules?.category || data.rules.category === "telegram";
+}
 function sourceName(lot) {
   return origins[lot.origin] || "Происхождение уточняется";
 }
@@ -132,7 +135,7 @@ function list(items) {
   return `<div class="offer-list">${items.map(({lot, quote}) => {
     const direction = quote.net > 0 ? "good" : quote.net < 0 ? "loss" : "";
     return `<button class="offer-row" type="button" data-lot="${esc(lot.id)}" aria-label="${esc(lot.title)}">
-      <span class="offer-identity"><span class="country-chip">${esc(lot.country)}</span><span>
+      <span class="offer-identity"><span class="country-chip">${esc(lot.country || (data.category_label || "").slice(0, 3))}</span><span>
       <span class="offer-title">${esc(lot.title)}</span><span class="offer-meta">#${esc(lot.id)} · ${esc(lot.delivery || "Формат уточняется")}</span></span></span>
       <span class="offer-column"><b class="num">${esc(rub(lot.cents))}</b><small>Цена лота</small></span>
       <span class="offer-column ${direction}"><b class="num">${esc(rub(quote.net, true))}</b><small>Прибыль</small></span>${icon("next")}</button>`;
@@ -146,8 +149,9 @@ function overview() {
   const profitable = rules ? data.offers.filter(x => Number.isFinite(x.quote.net) && x.quote.net >= rules.min_profit).length : 0;
   const rate = rules ? `${rules.interval} сек` : "Профиль LZT нужен для запуска";
   const active = activeProfile();
+  const scope = telegramCategory() ? `Страны: ${rules?.countries.join(", ") || "—"}` : data.category_label;
   return `<section class="hero"><div class="hero-body"><h1>Мониторинг<br><span>LZT Market</span></h1>
-    <p class="hero-meta">${icon("antenna")}${rules ? `Страны: ${esc(rules.countries.join(", "))} <span>·</span> Интервал ${rate}` : rate}</p>
+    <p class="hero-meta">${icon("antenna")}${rules ? `${esc(scope)} <span>·</span> Интервал ${rate}` : rate}</p>
     <div class="hero-actions">${active ? scanner() : button("Подключить профиль", "plus", 'data-view="profiles"', "primary")}
     ${button("Фильтры", "sliders", 'data-view="filters"', "ghost")}</div></div></section>
     <div class="stats">
@@ -157,7 +161,7 @@ function overview() {
     </div>
     <div class="dashboard-grid"><section class="card"><div class="section-head"><h2>Последние лоты</h2><button class="link" data-view="offers">Все лоты ${icon("next")}</button></div>${list(data.offers.slice(0, 5))}</section>
     <section class="card radar-card"><h2>Фильтры мониторинга</h2>
-      ${facts([["Страны", rules?.countries.join(" · ") || "—"], ["Цена закупки до", rub(rules?.price_max)], ["Минимальная прибыль", rub(rules?.min_profit)], ["Обновление", rules ? `Каждые ${rules.interval} сек` : "—"]])}
+      ${facts([telegramCategory() ? ["Страны", rules?.countries.join(" · ") || "—"] : ["Категория", data.category_label], ["Цена закупки до", rub(rules?.price_max)], ["Минимальная прибыль", rub(rules?.min_profit)], ["Обновление", rules ? `Каждые ${rules.interval} сек` : "—"]])}
       ${button(rules?.enabled ? "Пауза мониторинга" : "Включить мониторинг", rules?.enabled ? "pause" : "play", 'data-action="toggle"', "ghost compact")}
       ${data.last_error ? `<p class="monitor-error">${esc(data.last_error)}</p>` : ""}
     </section></div>`;
@@ -193,13 +197,13 @@ function formCard(title, symbol, fields) {
 }
 function filtersPage() {
   const r = data.rules;
-  const header = sectionBanner("Фильтры", "Настройки сохраняются отдельно для каждого профиля.");
+  const header = sectionBanner("Фильтры", r ? `Категория: ${data.category_label || "Telegram"}` : "Сначала подключи профиль LZT.");
   if (!r) return `${header}<section class="card empty"><p>Сначала добавь профиль LZT.</p><br>${button("Профили", "user", 'data-view="profiles"', "primary")}</section>`;
   const minMax = `<div class="field-row">${field("price_min", "Закупка от, ₽", rubInput(r.price_min), "", true)}
       ${field("price_max", "Закупка до, ₽", rubInput(r.price_max), "", true)}</div>`;
   return `${header}<form id="filters-form"><div class="form-grid">
-    ${formCard("Поиск лотов", "sliders", field("countries", "Страны", r.countries.join(", "), "Коды через запятую, например US, KZ.") +
-       field("origins", "Происхождение", r.origins.join(", "), "self_registration, personal, autoreg") +
+    ${formCard("Поиск лотов", "sliders", (telegramCategory() ? field("countries", "Страны", r.countries.join(", "), "Коды через запятую, например US, KZ.") : "") +
+       field("origins", "Происхождение", r.origins.join(", "), (telegramCategory() ? "self_registration, personal, autoreg" : "personal, autoreg")) +
        field("sellers", "ID продавцов", r.sellers.join(", ") || "*", "* для всех продавцов.") +
        field("keywords", "Слова в названии", r.keywords.join(", ") || "*", "* для поиска без ключевых слов."))}
     ${formCard("Цена и прибыль", "chart", minMax +
@@ -297,7 +301,7 @@ function showLot(id) {
   if (!entry) return;
   const {lot, quote} = entry;
   const dialog = document.querySelector("#detail");
-  dialog.innerHTML = `<div class="detail-header"><div><h2>${esc(lot.title)}</h2><p>${esc(lot.country)} · #${esc(lot.id)} · ${esc(sourceName(lot))}</p></div>
+  dialog.innerHTML = `<div class="detail-header"><div><h2>${esc(lot.title)}</h2><p>${esc(lot.country || data.category_label || "Telegram")} · #${esc(lot.id)} · ${esc(sourceName(lot))}</p></div>
     <button type="button" class="close" data-action="close" aria-label="Закрыть">${icon("close")}</button></div>
     <div class="detail-body">
       ${facts([["Цена лота", rub(lot.cents)], ["Минимум среди аналогов", rub(quote.minimum)], ["Оценка выставления", rub(quote.proposed)],
@@ -441,7 +445,7 @@ app.addEventListener("submit", async event => {
   try {
     const values = readRules(form);
     if (isDemo) demoUpdateRules(values);
-    else await request("rules", {alias: data.active, values});
+    else await request("rules", {alias: data.active, category: data.rules.category, values});
     await refresh();
     notice("Фильтры сохранены.");
   } catch (error) {

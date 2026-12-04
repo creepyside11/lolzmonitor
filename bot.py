@@ -19,8 +19,8 @@ from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 from market import (
-    FIELDS, ORIGIN_LABELS, Market, MarketError, change_setting, matches,
-    positive_int, quote_for, rub, short_text,
+    CATEGORIES, FIELDS, ORIGIN_LABELS, Market, MarketError, category_title, change_setting, matches,
+    positive_int, quote_for, rub, short_text, switch_category,
 )
 from storage import Store
 from miniapp import start_web
@@ -39,11 +39,12 @@ def keyboard(rows):
 
 
 MENU = keyboard([
-    [button("Профили LZT", "accounts"), button("Баланс", "balance")],
-    [button("Фильтры и сборы", "settings"), button("Проверить лоты", "scan")],
-    [button("Мониторинг", "monitor"), button("Последние лоты", "history")],
+    [button("👤 Профили LZT", "accounts"), button("💰 Баланс", "balance")],
+    [button("🗂 Категории", "categories"), button("📋 Мои объявления", "own")],
+    [button("⚙️ Фильтры и сборы", "settings"), button("🔎 Проверить лоты", "scan")],
+    [button("📡 Мониторинг", "monitor"), button("🕒 Последние лоты", "history")],
 ])
-BACK = keyboard([[button("В меню", "menu")]])
+BACK = keyboard([[button("🏠 В меню", "menu")]])
 
 
 def display_setting(rules, key):
@@ -72,6 +73,7 @@ class Tracker:
         self.market = None
         self.task = None
         self.pending_input = None
+        self.own_view = None
         self.scan_lock = asyncio.Lock()
         self.next_scan = {}
         self.last_error = {}
@@ -86,6 +88,8 @@ class Tracker:
             BotCommand("start", "Главное меню"),
             BotCommand("accounts", "Профили LZT"),
             BotCommand("balance", "Баланс выбранного профиля"),
+            BotCommand("categories", "Категории мониторинга"),
+            BotCommand("myads", "Мои объявления LZT"),
             BotCommand("settings", "Фильтры, сборы и прибыль"),
             BotCommand("scan", "Проверить новые объявления"),
             BotCommand("draft", "Черновик по ID лота"),
@@ -120,7 +124,7 @@ class Tracker:
 
     async def reply(self, update, text, markup=BACK):
         if markup is MENU:
-            first = (InlineKeyboardButton("Открыть LolzMonitor", web_app=self.web_info),)
+            first = (InlineKeyboardButton("📊 Открыть LolzMonitor", web_app=self.web_info),)
             markup = InlineKeyboardMarkup((first, *MENU.inline_keyboard))
         await update.effective_message.reply_text(
             text, reply_markup=markup, disable_web_page_preview=True, do_quote=False,
@@ -139,6 +143,7 @@ class Tracker:
         action = {
             "/start": "menu", "/cancel": "menu", "/accounts": "accounts",
             "/balance": "balance", "/settings": "settings", "/scan": "scan",
+            "/categories": "categories", "/myads": "own",
             "/draft": "draft:" + (context.args[0] if context.args else ""),
         }[command]
         self.pending_input = None
@@ -183,7 +188,7 @@ class Tracker:
     async def dispatch(self, update, bot, action):
         try:
             if action == "menu":
-                await self.reply(update, "LZT Market · мониторинг и оценка цен", MENU)
+                await self.reply(update, "📊 LolzMonitor · мониторинг и оценка цен", MENU)
             elif action == "accounts":
                 await self.show_accounts(update)
             elif action == "add-token":
@@ -209,14 +214,40 @@ class Tracker:
                 if balance is None:
                     text += "\nLZT не вернул распознаваемый баланс в рублях."
                 await self.reply(update, text, MENU)
+            elif action == "categories":
+                await self.show_categories(update, self.selected())
+            elif action.startswith("category:"):
+                alias = self.selected()
+                category = action.removeprefix("category:")
+                if category not in CATEGORIES:
+                    raise MarketError("Категория не найдена.")
+                async with self.scan_lock:
+                    rules = self.store.get_rules(alias)
+                    self.store.save_rules(alias, switch_category(rules, category))
+                    self.next_scan.pop(alias, None)
+                    self.last_error.pop(alias, None)
+                await self.show_categories(update, alias)
+            elif action == "own":
+                await self.show_own_listings(update, self.selected(), reset=True)
+            elif action.startswith("own:"):
+                page = positive_int(action.removeprefix("own:"))
+                if page is None:
+                    raise MarketError("Страница объявлений не найдена.")
+                await self.show_own_listings(update, self.selected(), page)
             elif action == "settings":
                 await self.show_settings(update, self.selected())
             elif action.startswith("set:"):
                 key = action.removeprefix("set:")
                 if key not in FIELDS:
                     raise MarketError("Такой настройки нет.")
-                self.pending_input = (self.selected(), key)
-                await self.reply(update, FIELDS[key][1])
+                alias = self.selected()
+                if key == "countries" and self.store.get_rules(alias)["category"] != "telegram":
+                    raise MarketError("Фильтр по странам доступен для Telegram.")
+                self.pending_input = (alias, key)
+                help_text = FIELDS[key][1]
+                if key == "origins" and self.store.get_rules(alias)["category"] != "telegram":
+                    help_text = "Укажи происхождение через запятую. Доступны personal и autoreg."
+                await self.reply(update, help_text)
             elif action == "monitor":
                 await self.show_monitor(update, self.selected())
             elif action == "toggle":
@@ -240,14 +271,14 @@ class Tracker:
     async def show_accounts(self, update):
         active = self.store.active()
         connected = {row["alias"]: row["label"] for row in self.store.profiles()}
-        rows = [[button("Добавить по токену", "add-token")]]
+        rows = [[button("➕ Добавить по токену", "add-token")]]
         for alias in sorted(self.tokens):
             if alias in connected:
                 prefix = "✓ " if alias == active else ""
                 rows.append([button(f"{prefix}{alias} · {connected[alias]}", f"use:{alias}")])
             else:
                 rows.append([button(f"Добавить {alias}", f"add:{alias}")])
-        rows.append([button("В меню", "menu")])
+        rows.append([button("🏠 В меню", "menu")])
         text = "Выбери профиль для баланса, настроек и истории."
         if not self.tokens:
             text = "Нажми «Добавить по токену», чтобы подключить первый профиль LZT."
@@ -291,12 +322,60 @@ class Tracker:
         self.last_error.pop(alias, None)
         await self.reply(update, f"Подключён профиль {profile.name}.\nБаланс: {rub(profile.balance)}" + deletion_note, MENU)
 
+    async def show_categories(self, update, alias):
+        current = self.store.get_rules(alias)["category"]
+        items = [button(f"{'✅ ' if category == current else ''}{name}", f"category:{category}")
+                 for category, (name, _category_id) in CATEGORIES.items()]
+        rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+        rows.append([button("⚙️ Фильтры категории", "settings"), button("🏠 В меню", "menu")])
+        await self.reply(update, f"🗂 Категории LZT\nПрофиль {alias} · {category_title(current)}", keyboard(rows))
+
+    async def show_own_listings(self, update, alias, page=1, reset=False):
+        page_size = 6
+        if reset or self.own_view is None or self.own_view["alias"] != alias:
+            items, cursor = await self.market.own_listings(self.tokens[alias])
+            self.own_view = {"alias": alias, "items": items, "cursor": cursor}
+            page = 1
+
+        view = self.own_view
+        page = min(page, len(view["items"]) // page_size + 1)
+        start = (page - 1) * page_size
+        while start + page_size > len(view["items"]) and view["cursor"] is not None:
+            incoming, cursor = await self.market.own_listings(self.tokens[alias], view["cursor"])
+            seen = {lot.id for lot in view["items"]}
+            extra = [lot for lot in incoming if lot.id not in seen]
+            view["items"].extend(extra)
+            view["cursor"] = cursor if extra else None
+
+        total = len(view["items"])
+        if start >= total > 0:
+            page = (total + page_size - 1) // page_size
+            start = (page - 1) * page_size
+        page_items = view["items"][start:start + page_size]
+        text = f"📋 Мои объявления · {alias}\nСтраница {page}"
+        if not page_items:
+            text += "\n\n📭 Объявлений пока нет."
+        rows = []
+        for lot in page_items:
+            text += f"\n\n#{lot.id} · {lot.title}\n{lot.category} · {lot.price} · {lot.status}"
+            rows.append([InlineKeyboardButton(f"↗ Открыть #{lot.id}", url=f"https://lzt.market/{lot.id}")])
+        pager = []
+        if page > 1:
+            pager.append(button("⬅ Назад", f"own:{page - 1}"))
+        if start + page_size < total or view["cursor"] is not None:
+            pager.append(button("Дальше ➡", f"own:{page + 1}"))
+        if pager:
+            rows.append(pager)
+        rows.append([button("🔄 Обновить", "own"), button("🏠 В меню", "menu")])
+        await self.reply(update, text, keyboard(rows))
+
     async def show_settings(self, update, alias):
         rules = self.store.get_rules(alias)
         rows = [[button(f"{label} · {display_setting(rules, name)}"[:95], f"set:{name}")]
-                for name, (label, _) in FIELDS.items()]
-        rows.append([button("В меню", "menu")])
-        await self.reply(update, f"Настройки {alias}. Нажми на параметр, чтобы изменить.", keyboard(rows))
+                for name, (label, _) in FIELDS.items()
+                if name != "countries" or rules["category"] == "telegram"]
+        rows.append([button("🗂 Категории", "categories"), button("🏠 В меню", "menu")])
+        await self.reply(update, f"⚙️ {alias} · {category_title(rules['category'])}\nНажми на параметр, чтобы изменить.", keyboard(rows))
 
     def set_enabled(self, alias, enabled):
         rules = self.store.get_rules(alias)
@@ -306,22 +385,23 @@ class Tracker:
     async def show_monitor(self, update, alias):
         rules = self.store.get_rules(alias)
         status = "включён" if rules["enabled"] else "на паузе"
-        text = f"{alias} · мониторинг {status}.\nОпрос раз в {rules['interval']} сек."
+        text = f"📡 {alias} · {category_title(rules['category'])}\nМониторинг {status}. Опрос раз в {rules['interval']} сек."
         if alias in self.last_error:
             text += "\nПоследняя ошибка: " + self.last_error[alias]
         rows = [[button("Пауза" if rules["enabled"] else "Включить мониторинг", "toggle")],
-                [button("В меню", "menu")]]
+                [button("🏠 В меню", "menu")]]
         await self.reply(update, text, keyboard(rows))
 
     async def show_history(self, update, alias):
-        offers = self.store.history(alias)
+        category = self.store.get_rules(alias)["category"]
+        offers = self.store.history(alias, category=category)
         if not offers:
             await self.reply(update, "Пока нет лотов в истории. Запусти проверку.", MENU)
             return
         rows = [[button(f"#{entry['lot']['id']} · {rub(entry['lot']['cents'])}", f"draft:{entry['lot']['id']}")]
                 for entry in offers]
-        rows.append([button("В меню", "menu")])
-        await self.reply(update, f"Последние лоты профиля {alias}. Нажми на лот для оценки и черновика.", keyboard(rows))
+        rows.append([button("🏠 В меню", "menu")])
+        await self.reply(update, f"🕒 Последние лоты · {category_title(category)} · {alias}. Нажми на лот для оценки и черновика.", keyboard(rows))
 
     async def show_draft(self, update, alias, raw_id):
         lot_id = positive_int(raw_id)
@@ -339,13 +419,16 @@ class Tracker:
             return await self.write_draft(lot)
         origin = ORIGIN_LABELS[lot["origin"]]
         delivery = lot["delivery"] or "уточнить"
-        return (f"Telegram · {lot['country']}\n"
-                f"Страна: {lot['country']}. Происхождение по данным объявления: {origin}. "
-                f"Способ выдачи по объявлению: {delivery}. Гарантию уточнить перед публикацией.")
+        title = category_title(lot.get("category", "telegram"))
+        location = f" · {lot['country']}" if lot.get("country") else ""
+        return (f"{title}{location}\n"
+                f"По данным объявления происхождение — {origin}. "
+                f"Формат выдачи — {delivery}. Гарантию уточнить перед публикацией.")
 
     async def write_draft(self, lot):
         facts = {
-            "country": lot["country"],
+            "category": category_title(lot.get("category", "telegram")),
+            "country": lot["country"] or None,
             "declared_origin": ORIGIN_LABELS[lot["origin"]],
             "declared_delivery": lot["delivery"] or None,
         }
@@ -372,17 +455,19 @@ class Tracker:
 
     @staticmethod
     def offer_buttons(lot_id, add_draft=True):
-        rows = [[InlineKeyboardButton("Открыть лот на LZT", url=f"https://lzt.market/{lot_id}")]]
+        rows = [[InlineKeyboardButton("↗ Открыть лот на LZT", url=f"https://lzt.market/{lot_id}")]]
         if add_draft:
-            rows.append([button("Посмотреть черновик", f"draft:{lot_id}")])
+            rows.append([button("📝 Посмотреть черновик", f"draft:{lot_id}")])
         return keyboard(rows)
 
     @staticmethod
     def offer_text(alias, entry):
         lot, quote = entry["lot"], entry["quote"]
         status = entry["interest"]
+        category = category_title(lot.get("category", "telegram"))
+        country = f" · {lot['country']}" if lot.get("country") else ""
         return (
-            f"{alias} · {lot['country']} · лот #{lot['id']}\n"
+            f"🔎 {alias} · {category}{country} · лот #{lot['id']}\n"
             f"{lot['title']}\n"
             f"Цена лота: {rub(lot['cents'])}\n"
             f"Минимум похожих: {rub(quote['minimum'])}\n"
@@ -404,7 +489,7 @@ class Tracker:
                 raise MarketError("Проверка уже недавно выполнялась. Подожди до следующего интервала.")
             self.next_scan[alias] = now + rules["interval"]
             try:
-                result = await self.check_countries(bot, alias, rules)
+                result = await self.scan_catalog(bot, alias, rules)
             except MarketError as exc:
                 self.last_error[alias] = str(exc)
                 self.next_scan[alias] = now + max(rules["interval"], 120)
@@ -412,13 +497,15 @@ class Tracker:
             self.last_error.pop(alias, None)
             return result
 
-    async def check_countries(self, bot, alias, rules):
+    async def scan_catalog(self, bot, alias, rules):
         found = new = 0
         token = self.tokens[alias]
-        for country in rules["countries"]:
+        category = rules["category"]
+        countries = rules["countries"] if category == "telegram" else [""]
+        for country in countries:
             recent, low = await asyncio.gather(
-                self.market.listings(token, country, rules["origins"], "pdate_to_down"),
-                self.market.listings(token, country, rules["origins"], "price_to_up"),
+                self.market.listings(token, country, rules["origins"], "pdate_to_down", category),
+                self.market.listings(token, country, rules["origins"], "price_to_up", category),
             )
             pool = list({lot.id: lot for lot in [*recent, *low]}.values())
             for lot in recent:
@@ -431,7 +518,7 @@ class Tracker:
                 new += int(self.store.remember(alias, {
                     "lot": asdict(lot), "quote": asdict(quote), "interest": quote.interest(rules),
                 }))
-        for entry in self.store.pending(alias, rules["alerts"]):
+        for entry in self.store.pending(alias, rules["alerts"], category=category):
             lot_id = entry["lot"]["id"]
             await bot.send_message(
                 self.owner, self.offer_text(alias, entry), reply_markup=self.offer_buttons(lot_id),
@@ -496,7 +583,7 @@ def main():
             app = (Application.builder().token(token).post_init(tracker.start)
                    .post_stop(tracker.stop).post_shutdown(tracker.stop).build())
             app.add_handler(CommandHandler(
-                ["start", "cancel", "accounts", "balance", "settings", "scan", "draft"], tracker.command,
+                ["start", "cancel", "accounts", "balance", "categories", "myads", "settings", "scan", "draft"], tracker.command,
             ))
             app.add_handler(CallbackQueryHandler(tracker.callback))
             app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, tracker.text_input))

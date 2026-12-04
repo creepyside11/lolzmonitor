@@ -7,6 +7,28 @@ import httpx
 
 API = "https://api.lzt.market"
 RUB_CODES = {"rub", "rur", "₽"}
+CATEGORIES = {
+    "telegram": ("Telegram", 24), "supercell": ("Supercell", 15),
+    "steam": ("Steam", 1), "warface": ("Warface", 4),
+    "roblox": ("Roblox", 31), "minecraft": ("Minecraft", 28),
+    "hytale": ("Hytale", 8), "fortnite": ("Fortnite", None),
+    "riot": ("Riot Games", 13), "epicgames": ("Epic Games", 9),
+    "ea": ("EA", 3), "uplay": ("Ubisoft", 5),
+    "socialclub": ("Rockstar", 7), "battlenet": ("Battle.net", 11),
+    "escape-from-tarkov": ("Escape from Tarkov", 18),
+    "world-of-tanks": ("World of Tanks", 14), "wot-blitz": ("WoT Blitz", None),
+    "mihoyo": ("HoYoverse", 17), "discord": ("Discord", 22),
+    "tiktok": ("TikTok", 20), "instagram": ("Instagram", 10),
+    "chatgpt": ("ИИ и подписки", 6), "capcut": ("CapCut", None),
+    "vpn": ("VPN", 19), "gifts": ("Подарки", 30),
+}
+CATEGORY_NAMES = {number: label for label, number in CATEGORIES.values() if number}
+OWN_STATES = {
+    "active": "В продаже", "paid": "Продано", "sold": "Продано",
+    "closed": "Закрыто", "deleted": "Удалено", "draft": "Черновик",
+    "awaiting": "Ожидает публикации", "checking": "На проверке",
+}
+
 ORIGINS = {"self_registration", "personal", "autoreg"}
 ORIGIN_LABELS = {
     "self_registration": "саморегистрация",
@@ -32,11 +54,34 @@ FIELDS = {
 
 def defaults():
     return {
-        "countries": ["US", "KZ"], "origins": ["self_registration", "personal"],
+        "category": "telegram", "countries": ["US", "KZ"], "origins": ["self_registration", "personal"],
         "sellers": [], "keywords": [], "price_min": 0, "price_max": 15_000,
         "min_profit": 1_000, "fee": None, "extra": 0, "interval": 60,
         "comparables": 3, "alerts": 4, "enabled": False, "only_profitable": False,
     }
+
+
+def switch_category(rules, category):
+    previous = rules["category"]
+    if previous == category:
+        return rules
+    saved = {
+        **rules.get("category_filters", {}),
+        previous: {name: rules[name] for name in FIELDS},
+    }
+    settings = saved.get(category)
+    if settings is None:
+        settings = defaults()
+        if category != "telegram":
+            settings.update(origins=["personal", "autoreg"], price_max=1_000_000)
+    return {
+        **rules, **{name: settings[name] for name in FIELDS},
+        "category": category, "category_filters": saved,
+    }
+
+
+def category_title(category):
+    return CATEGORIES.get(category, (category, None))[0]
 
 
 def minor_units(value):
@@ -80,8 +125,9 @@ def change_setting(rules, key, raw):
             raise ValueError("Используй двухбуквенные коды стран, например US,KZ.")
     elif key == "origins":
         value = entries(raw, str.lower)
-        if not set(value) <= ORIGINS:
-            raise ValueError("Доступны self_registration, personal, autoreg.")
+        available = ORIGINS if rules.get("category", "telegram") == "telegram" else {"personal", "autoreg"}
+        if not set(value) <= available:
+            raise ValueError("Доступны " + ", ".join(sorted(available)) + ".")
     elif key == "sellers":
         value = entries(raw, lambda x: bounded_int(x, 1, 2**53), optional=True)
     elif key == "keywords":
@@ -135,6 +181,7 @@ class Lot:
     delivery: str
     age_band: str = ""
     warranty: str = ""
+    category: str = "telegram"
 
     @property
     def url(self):
@@ -149,7 +196,7 @@ def delivery_kind(item, title):
     return {(True, False): "код", (False, True): "файлы", (True, True): "код и файлы"}.get((code, file), "")
 
 
-def parse_lot(item, country):
+def parse_lot(item, country, category="telegram"):
     if not isinstance(item, dict):
         return None
     lot_id = positive_int(item.get("item_id"))
@@ -160,12 +207,15 @@ def parse_lot(item, country):
     if (
         lot_id is None or price is None or price <= 0 or origin not in ORIGINS
         or (currency and currency not in RUB_CODES)
-        or (re.fullmatch(r"[A-Z]{2}", observed) and observed != country)
+        or (category == "telegram" and re.fullmatch(r"[A-Z]{2}", observed) and observed != country)
     ):
         return None
     seller = item.get("seller") if isinstance(item.get("seller"), dict) else {}
     seller_id = positive_int(first_value(item, "user_id", "seller_id")) or positive_int(seller.get("user_id"))
     title = short_text(item.get("title")) or f"Лот {lot_id}"
+    warranty = short_text(first_value(item, "guarantee_type", "warranty_type"), 32).casefold()
+    if category != "telegram":
+        return Lot(lot_id, title, price, "", origin, seller_id, "", warranty=warranty, category=category)
     age = first_value(item, "telegram_age_days", "age_days")
     if age is None:
         age_hint = re.search(r"(?:возраст|отл[её]жка|age)\D{0,7}([0-9]{1,4})\s*(?:дн|дней|day)", title.casefold())
@@ -174,7 +224,6 @@ def parse_lot(item, country):
     bands = ((7, "до недели"), (30, "неделя–месяц"), (90, "1–3 месяца"),
              (365, "3–12 месяцев"), (10_000, "от года"))
     age_band = next((name for limit, name in bands if age is not None and age <= limit), "")
-    warranty = short_text(first_value(item, "guarantee_type", "warranty_type"), 32).casefold()
     return Lot(lot_id, title, price, country, origin, seller_id, delivery_kind(item, title), age_band, warranty)
 
 
@@ -203,10 +252,14 @@ class Quote:
 def quote_for(lot, pool, rules):
     nearby = [
         other for other in pool
-        if lot.id != other.id and other.country == lot.country and other.origin == lot.origin
+        if lot.id != other.id and other.category == lot.category
+        and other.country == lot.country and other.origin == lot.origin
         and (lot.seller is None or lot.seller != other.seller)
-        and bool(lot.delivery) and other.delivery == lot.delivery
         and other.age_band == lot.age_band and other.warranty == lot.warranty
+        and (
+            bool(lot.delivery) and other.delivery == lot.delivery
+            if lot.category == "telegram" else other.title.casefold() == lot.title.casefold()
+        )
     ]
     prices = {}
     for other in sorted(nearby, key=lambda x: x.cents):
@@ -232,6 +285,24 @@ class MarketProfile:
     name: str
     balance: int | None
     identity: str | None
+
+
+@dataclass(frozen=True)
+class OwnListing:
+    id: int
+    title: str
+    category: str
+    price: str
+    status: str
+
+
+def listing_rows(data):
+    items = data.get("items")
+    if isinstance(items, dict):
+        items = items.values()
+    elif not isinstance(items, list):
+        raise MarketError("LZT вернул объявления в неизвестном формате.")
+    return [item for item in items if isinstance(item, dict)]
 
 
 class Market:
@@ -298,14 +369,44 @@ class Market:
             balance = None
         return MarketProfile(name, balance, identity)
 
-    async def listings(self, token, country, origins, order):
-        query = [("order_by", order), ("currency", "rub"), ("country[]", country.lower())]
+    async def listings(self, token, country, origins, order, category="telegram"):
+        if category not in CATEGORIES:
+            raise MarketError("Выбери категорию LZT.")
+        query = [("order_by", order), ("currency", "rub")]
+        if category == "telegram" and country:
+            query.append(("country[]", country.lower()))
         query += [("origin[]", value) for value in origins]
-        data = await self.get(token, "/telegram", params=query)
-        items = data.get("items")
-        if isinstance(items, dict):
-            items = items.values()
-        elif not isinstance(items, list):
-            raise MarketError("LZT вернул каталог в неизвестном формате.")
-        parsed = [parse_lot(item, country) for item in items]
+        data = await self.get(token, "/" + category, params=query)
+        parsed = [parse_lot(item, country, category) for item in listing_rows(data)]
         return [lot for lot in parsed if lot is not None]
+
+    async def own_listings(self, token, after=None):
+        params = {"order_by": "pdate_to_down"}
+        if after is not None:
+            params["after"] = after
+        data = await self.get(token, "/user/items", params=params)
+        rows = {}
+        for item in listing_rows(data):
+            lot_id = positive_int(item.get("item_id"))
+            if lot_id is None:
+                continue
+            category_id = positive_int(item.get("category_id"))
+            category = CATEGORY_NAMES.get(category_id) or short_text(item.get("category_title"), 35)
+            currency = short_text(first_value(item, "price_currency", "currency"), 8)
+            cents = minor_units(item.get("price"))
+            if currency and currency.casefold() not in RUB_CODES:
+                price = "—" if cents is None else f"{Decimal(cents) / 100:g} {currency.upper()}"
+            else:
+                price = rub(cents)
+            state = short_text(first_value(item, "item_state", "status"), 24).casefold()
+            rows[lot_id] = OwnListing(
+                lot_id, short_text(item.get("title"), 85) or f"Лот #{lot_id}",
+                category or "Категория не указана", price, OWN_STATES.get(state, "Статус не указан"),
+            )
+        pagination = data.get("pagination") if isinstance(data.get("pagination"), dict) else {}
+        cursor = first_value(data, "next_cursor", "nextCursor", "next_after", "nextAfter", "nextPage")
+        if cursor is None:
+            cursor = first_value(pagination, "next_cursor", "nextCursor", "after")
+        if not isinstance(cursor, (int, str)) or isinstance(cursor, bool) or len(str(cursor)) > 250:
+            cursor = None
+        return list(rows.values()), str(cursor) if cursor is not None and str(cursor) != after else None

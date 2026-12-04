@@ -34,11 +34,15 @@ class Store:
             );
             CREATE TABLE IF NOT EXISTS offers (
                 alias TEXT NOT NULL, lot_id INTEGER NOT NULL, snapshot TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'telegram',
                 pending INTEGER NOT NULL CHECK(pending IN (0, 1)),
                 created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s', 'now') AS INTEGER)),
                 PRIMARY KEY (alias, lot_id)
             );
         """)
+        if "category" not in {row["name"] for row in self.db.execute("PRAGMA table_info(offers)")}:
+            self.db.execute("ALTER TABLE offers ADD COLUMN category TEXT NOT NULL DEFAULT 'telegram'")
+        self.db.execute("CREATE INDEX IF NOT EXISTS offers_by_category ON offers(alias, category, pending, created_at)")
 
     def profiles(self):
         return list(self.db.execute("SELECT alias, label FROM profiles ORDER BY alias"))
@@ -132,15 +136,16 @@ class Store:
     def remember(self, alias, snapshot):
         with self.db:
             result = self.db.execute(
-                "INSERT OR IGNORE INTO offers(alias, lot_id, snapshot, pending) VALUES(?, ?, ?, 1)",
-                (alias, snapshot["lot"]["id"], json.dumps(snapshot, ensure_ascii=False)),
+                "INSERT OR IGNORE INTO offers(alias, lot_id, snapshot, category, pending) VALUES(?, ?, ?, ?, 1)",
+                (alias, snapshot["lot"]["id"], json.dumps(snapshot, ensure_ascii=False),
+                 snapshot["lot"].get("category", "telegram")),
             )
         return result.rowcount == 1
 
-    def pending(self, alias, limit):
+    def pending(self, alias, limit, category="telegram"):
         rows = self.db.execute(
-            "SELECT snapshot FROM offers WHERE alias = ? AND pending = 1 "
-            "ORDER BY created_at, lot_id LIMIT ?", (alias, limit),
+            "SELECT snapshot FROM offers WHERE alias = ? AND category = ? AND pending = 1 "
+            "ORDER BY created_at, lot_id LIMIT ?", (alias, category, limit),
         )
         return [json.loads(row["snapshot"]) for row in rows]
 
@@ -148,10 +153,10 @@ class Store:
         with self.db:
             self.db.execute("UPDATE offers SET pending = 0 WHERE alias = ? AND lot_id = ?", (alias, lot_id))
 
-    def history(self, alias, limit=10):
+    def history(self, alias, limit=10, category="telegram"):
         rows = self.db.execute(
-            "SELECT snapshot FROM offers WHERE alias = ? ORDER BY created_at DESC, lot_id DESC LIMIT ?",
-            (alias, limit),
+            "SELECT snapshot FROM offers WHERE alias = ? AND category = ? ORDER BY created_at DESC, lot_id DESC LIMIT ?",
+            (alias, category, limit),
         )
         return [json.loads(row["snapshot"]) for row in rows]
 
