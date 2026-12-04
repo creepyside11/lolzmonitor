@@ -3,13 +3,14 @@ import json
 import os
 import re
 import time
+from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import parse_qsl
 
 from aiohttp import web
 from telegram.error import TelegramError
 
-from market import FIELDS, MarketError, category_title, change_setting, minor_units, positive_int
+from market import MarketError, category_title, change_setting, minor_units, positive_int
 
 
 PUBLIC = Path(__file__).resolve().parent / "web"
@@ -135,7 +136,10 @@ class MiniEndpoints:
         store = self.tracker.store
         labels = {row["alias"]: row["label"] for row in store.profiles()}
         profiles = [
-            {"alias": alias, "label": labels.get(alias, alias), "connected": alias in labels}
+            {
+                "alias": alias, "label": labels.get(alias, alias), "connected": alias in labels,
+                "market": self.tracker.market_key(alias),
+            }
             for alias in sorted(self.tracker.tokens)
         ]
         selected = store.active()
@@ -154,11 +158,24 @@ class MiniEndpoints:
 
     async def balance(self, _request):
         alias = self.tracker.selected()
-        _name, balance = await self.tracker.market.profile(self.tracker.tokens[alias])
+        market = self.tracker.market_for(alias)
+        _name, balance = await market.profile(self.tracker.tokens[alias])
         return {
             "alias": alias,
             "value": balance,
-            "error": "" if balance is not None else "LZT не вернул баланс в рублях.",
+            "error": "" if balance is not None else f"{market.label} не вернул баланс в рублях.",
+        }
+
+    async def own(self, request):
+        alias = self.active_for(request.query)
+        market = self.tracker.market_for(alias)
+        after = request.query.get("after")
+        if after is not None and not 1 <= len(after) <= 250:
+            raise ValueError("Страница объявлений не найдена.")
+        items, cursor = await market.own_listings(self.tracker.tokens[alias], after)
+        return {
+            "alias": alias, "after": cursor,
+            "items": [asdict(lot) for lot in items],
         }
 
     async def profile(self, request):
@@ -166,7 +183,7 @@ class MiniEndpoints:
         if not isinstance(alias, str) or alias not in self.tracker.tokens:
             raise ValueError("В настройках запуска нет такого профиля.")
         if self.tracker.store.get_rules(alias) is None:
-            label, _balance = await self.tracker.market.profile(self.tracker.tokens[alias])
+            label, _balance = await self.tracker.market_for(alias).profile(self.tracker.tokens[alias])
             self.tracker.store.add(alias, label)
         else:
             self.tracker.store.select(alias)
@@ -185,12 +202,12 @@ class MiniEndpoints:
         body = await self.payload(request)
         alias = self.active_for(body)
         values = body.get("values")
-        if not isinstance(values, dict) or set(values) - FIELDS.keys():
+        rules = self.tracker.store.get_rules(alias)
+        if not isinstance(values, dict) or set(values) - set(self.tracker.filter_fields(alias, rules)):
             raise ValueError("Неизвестные параметры фильтров.")
         if any(not isinstance(value, str) or len(value) > 250 for value in values.values()):
             raise ValueError("Формат одного из полей не поддерживается.")
 
-        rules = self.tracker.store.get_rules(alias)
         if body.get("category", rules["category"]) != rules["category"]:
             raise ValueError("Категория изменилась в боте. Открой настройки заново.")
         order = ["countries", "origins", "sellers", "keywords", "price_min", "price_max",
@@ -206,7 +223,7 @@ class MiniEndpoints:
             if key == "fee" and not values[key].strip():
                 rules = {**rules, "fee": None}
             else:
-                rules = change_setting(rules, key, values[key])
+                rules = change_setting(rules, key, values[key], self.tracker.market_key(alias))
         if rules["only_profitable"] and rules["fee"] is None:
             raise ValueError("Для фильтра по прибыли укажи сбор с продажи.")
         self.tracker.store.save_rules(alias, rules)
@@ -220,6 +237,8 @@ class MiniEndpoints:
     async def draft(self, request):
         lot_id = positive_int((await self.payload(request)).get("id"))
         alias = self.tracker.selected()
+        if self.tracker.market_key(alias) == "tronaccs":
+            raise ValueError("Черновики доступны для профилей LZT.")
         entry = self.tracker.store.offer(alias, lot_id) if lot_id else None
         if entry is None:
             raise ValueError("В истории выбранного профиля нет такого лота.")
@@ -235,7 +254,7 @@ def create_web_app(tracker=None, bot=None, token=""):
     app.router.add_get("/assets/{file}", frontend_file)
 
     api = MiniEndpoints(tracker, bot, token)
-    for name in ("state", "balance"):
+    for name in ("state", "balance", "own"):
         app.router.add_get(f"/api/{name}", api.secure(getattr(api, name)))
     for name in ("profile", "monitor", "rules", "scan", "draft"):
         app.router.add_post(f"/api/{name}", api.secure(getattr(api, name)))

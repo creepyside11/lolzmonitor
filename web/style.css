@@ -106,6 +106,9 @@ button, h1, h2, h3, p { margin: 0; }
 .offer-list { display: grid; }
 .offer-row { width: 100%; padding: 11px 15px; display: grid; grid-template-columns: minmax(118px, 1.65fr) minmax(65px, .7fr) minmax(60px, .65fr) 18px; align-items: center; gap: 7px; text-align: left; background: transparent; color: var(--text); border: 0; border-top: 1px solid #303027; }
 .offer-row:hover { background: #29271f; }
+.offer-row.single-price { grid-template-columns: minmax(0, 1fr) max-content 18px; }
+.single-price .offer-identity > span { min-width: 0; }
+.single-price .offer-meta { overflow: hidden; text-overflow: ellipsis; }
 .offer-row:last-child { border-radius: 0 0 15px 15px; }
 .offer-row > .icon { width: 16px; height: 16px; color: var(--muted); }
 .offer-identity { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -151,6 +154,8 @@ button, h1, h2, h3, p { margin: 0; }
 .tabs button { padding: 6px 9px; border: 0; border-radius: 6px; background: none; color: var(--muted); white-space: nowrap; text-align: left; font-weight: 650; font-size: 11px; }
 .tabs button[aria-pressed="true"] { color: var(--accent); background: #34291e; }
 .profile-list { display: grid; gap: 10px; }
+.profile-add { display: flex; flex-wrap: wrap; gap: 8px; }
+.balance-row { flex-wrap: wrap; }
 .profile-row { display: flex; gap: 11px; align-items: center; justify-content: space-between; padding: 13px 15px; }
 .profile-row-main { display: flex; gap: 10px; align-items: center; min-width: 0; }
 .profile-row-main div { min-width: 0; }

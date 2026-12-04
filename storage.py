@@ -62,11 +62,11 @@ class Store:
         with self.db:
             self._select(alias)
 
-    def _upsert_profile(self, alias, label):
+    def _upsert_profile(self, alias, label, rules=None):
         self.db.execute(
             "INSERT INTO profiles VALUES(?, ?, ?) "
             "ON CONFLICT(alias) DO UPDATE SET label = excluded.label",
-            (alias, label, json.dumps(defaults())),
+            (alias, label, json.dumps(rules if rules is not None else defaults())),
         )
         self._select(alias)
 
@@ -100,7 +100,7 @@ class Store:
         try:
             cipher = self._token_cipher()
         except (OSError, ValueError):
-            LOG.error("Не удалось открыть ключ шифрования токенов LZT.")
+            LOG.error("Не удалось открыть ключ шифрования API-токенов.")
             return {}
         tokens = {}
         for row in rows:
@@ -114,10 +114,20 @@ class Store:
         row = self.db.execute("SELECT alias FROM profile_tokens WHERE identity = ?", (identity,)).fetchone()
         return row["alias"] if row else None
 
+    def tronaccs_profiles(self):
+        return {
+            row["alias"] for row in self.db.execute(
+                "SELECT alias FROM profile_tokens WHERE identity LIKE 'tronaccs:%'"
+            )
+        }
+
     def save_token(self, alias, label, identity, token):
         encrypted = self._token_cipher().encrypt(token.encode("ascii"))
+        rules = defaults()
+        if identity.startswith("tronaccs:"):
+            rules["countries"] = []
         with self.db:
-            self._upsert_profile(alias, label)
+            self._upsert_profile(alias, label, rules)
             self.db.execute(
                 "INSERT INTO profile_tokens(alias, identity, encrypted_token) VALUES(?, ?, ?) "
                 "ON CONFLICT(alias) DO UPDATE SET identity = excluded.identity, "

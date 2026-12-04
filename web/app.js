@@ -33,6 +33,7 @@ const nav = [
   ["filters", "Фильтры", "sliders"], ["profiles", "Профили", "user"]
 ];
 const origins = {self_registration: "Саморегистрация", personal: "Личный", autoreg: "Авторегистрация"};
+const markets = {lzt: "LZT", tronaccs: "TronAccs"};
 const pageNames = Object.fromEntries(nav.map(([key, label]) => [key, label]));
 const number = new Intl.NumberFormat("ru-RU", {maximumFractionDigits: 2});
 let view = "overview";
@@ -96,7 +97,7 @@ function sourceName(lot) {
   return origins[lot.origin] || "Происхождение уточняется";
 }
 function logo(extra = "") {
-  return `<button class="brand ${extra}" type="button" data-view="overview"><img src="/assets/logo.png" width="42" height="42" alt=""><span>LolzMonitor<small>LZT Market</small></span></button>`;
+  return `<button class="brand ${extra}" type="button" data-view="overview"><img src="/assets/logo.png" width="42" height="42" alt=""><span>LolzMonitor<small>LZT · TronAccs</small></span></button>`;
 }
 function navLinks() {
   return nav.map(([key, label, symbol]) =>
@@ -109,6 +110,12 @@ function button(label, symbol, attrs, kind = "") {
 function activeProfile() {
   return data?.profiles.find(x => x.alias === data.active);
 }
+function isTron() {
+  return activeProfile()?.market === "tronaccs";
+}
+function marketLabel(profile = activeProfile()) {
+  return markets[profile?.market || "lzt"];
+}
 function profileLabel() {
   return activeProfile()?.label || activeProfile()?.alias || "Подключить профиль";
 }
@@ -116,7 +123,7 @@ function aside() {
   const profile = activeProfile();
   const initials = (profile?.alias || "LZ").slice(0, 2);
   return `<aside class="sidebar">${logo()}<nav class="sidenav" aria-label="Разделы">${navLinks()}</nav>
-    <button class="profile-button" type="button" data-view="profiles"><span class="avatar">${esc(initials)}</span><span><b>${esc(profileLabel())}</b><small>${profile ? esc(profile.alias) : "Профили LZT"}</small></span>${icon("next")}</button></aside>`;
+    <button class="profile-button" type="button" data-view="profiles"><span class="avatar">${esc(initials)}</span><span><b>${esc(profileLabel())}</b><small>${profile ? esc(marketLabel(profile)) : "Профили"}</small></span>${icon("next")}</button></aside>`;
 }
 function topbar() {
   const rules = data?.rules;
@@ -134,11 +141,11 @@ function list(items) {
   if (!items.length) return '<p class="empty">Подходящих лотов пока нет. Измени фильтры или запусти проверку.</p>';
   return `<div class="offer-list">${items.map(({lot, quote}) => {
     const direction = quote.net > 0 ? "good" : quote.net < 0 ? "loss" : "";
-    return `<button class="offer-row" type="button" data-lot="${esc(lot.id)}" aria-label="${esc(lot.title)}">
+    return `<button class="offer-row ${isTron() ? "single-price" : ""}" type="button" data-lot="${esc(lot.id)}" aria-label="${esc(lot.title)}">
       <span class="offer-identity"><span class="country-chip">${esc(lot.country || (data.category_label || "").slice(0, 3))}</span><span>
-      <span class="offer-title">${esc(lot.title)}</span><span class="offer-meta">#${esc(lot.id)} · ${esc(lot.delivery || "Формат уточняется")}</span></span></span>
+      <span class="offer-title">${esc(lot.title)}</span><span class="offer-meta">#${esc(lot.id)}${isTron() ? "" : ` · ${esc(lot.delivery || "Формат уточняется")}`}</span></span></span>
       <span class="offer-column"><b class="num">${esc(rub(lot.cents))}</b><small>Цена лота</small></span>
-      <span class="offer-column ${direction}"><b class="num">${esc(rub(quote.net, true))}</b><small>Прибыль</small></span>${icon("next")}</button>`;
+      ${isTron() ? "" : `<span class="offer-column ${direction}"><b class="num">${esc(rub(quote.net, true))}</b><small>Прибыль</small></span>`}${icon("next")}</button>`;
   }).join("")}</div>`;
 }
 function facts(rows) {
@@ -147,21 +154,25 @@ function facts(rows) {
 function overview() {
   const rules = data.rules;
   const profitable = rules ? data.offers.filter(x => Number.isFinite(x.quote.net) && x.quote.net >= rules.min_profit).length : 0;
-  const rate = rules ? `${rules.interval} сек` : "Профиль LZT нужен для запуска";
+  const rate = rules ? `${rules.interval} сек` : "Подключи профиль площадки";
   const active = activeProfile();
-  const scope = telegramCategory() ? `Страны: ${rules?.countries.join(", ") || "—"}` : data.category_label;
-  return `<section class="hero"><div class="hero-body"><h1>Мониторинг<br><span>LZT Market</span></h1>
+  const countryLabel = rules?.countries.join(", ") || (rules ? "Все" : "—");
+  const scope = telegramCategory() ? `Страны: ${countryLabel}` : data.category_label;
+  const market = active ? marketLabel(active) : "LZT и TronAccs";
+  return `<section class="hero"><div class="hero-body"><h1>Мониторинг<br><span>${esc(market)}</span></h1>
     <p class="hero-meta">${icon("antenna")}${rules ? `${esc(scope)} <span>·</span> Интервал ${rate}` : rate}</p>
     <div class="hero-actions">${active ? scanner() : button("Подключить профиль", "plus", 'data-view="profiles"', "primary")}
     ${button("Фильтры", "sliders", 'data-view="filters"', "ghost")}</div></div></section>
     <div class="stats">
-      ${stat("Баланс LZT", rub(balance.value), balance.error || active?.alias || "Выбери профиль", "wallet")}
+      ${stat(active ? `Баланс ${market}` : "Баланс", rub(balance.value), balance.error || active?.alias || "Выбери профиль", "wallet")}
       ${stat("Лоты в истории", String(data.offers.length), "В текущей выборке", "layers")}
-      ${stat("Выше порога", String(profitable), rules ? `От ${rub(rules.min_profit)} прибыли` : "Прибыль после сборов", "chart")}
+      ${isTron() ? stat("Категория", data.category_label, "TronAccs", "chart") :
+        stat("Выше порога", String(profitable), rules ? `От ${rub(rules.min_profit)} прибыли` : "Прибыль после сборов", "chart")}
     </div>
     <div class="dashboard-grid"><section class="card"><div class="section-head"><h2>Последние лоты</h2><button class="link" data-view="offers">Все лоты ${icon("next")}</button></div>${list(data.offers.slice(0, 5))}</section>
     <section class="card radar-card"><h2>Фильтры мониторинга</h2>
-      ${facts([telegramCategory() ? ["Страны", rules?.countries.join(" · ") || "—"] : ["Категория", data.category_label], ["Цена закупки до", rub(rules?.price_max)], ["Минимальная прибыль", rub(rules?.min_profit)], ["Обновление", rules ? `Каждые ${rules.interval} сек` : "—"]])}
+      ${facts([telegramCategory() ? ["Страны", countryLabel] : ["Категория", data.category_label], ["Цена закупки до", rub(rules?.price_max)],
+        ...(isTron() ? [] : [["Минимальная прибыль", rub(rules?.min_profit)]]), ["Обновление", rules ? `Каждые ${rules.interval} сек` : "—"]])}
       ${button(rules?.enabled ? "Пауза мониторинга" : "Включить мониторинг", rules?.enabled ? "pause" : "play", 'data-action="toggle"', "ghost compact")}
       ${data.last_error ? `<p class="monitor-error">${esc(data.last_error)}</p>` : ""}
     </section></div>`;
@@ -173,17 +184,17 @@ function filteredOffers() {
   const needle = search.toLocaleLowerCase("ru");
   return data.offers.filter(({lot, quote}) => {
     const byText = !needle || [lot.title, lot.id, lot.country].some(value => String(value).toLocaleLowerCase("ru").includes(needle));
-    const byCategory = offerFilter === "all" ||
+    const byCategory = isTron() || offerFilter === "all" ||
       (offerFilter === "profit" && Number.isFinite(quote.net) && quote.net >= (data.rules?.min_profit ?? 0)) ||
       (offerFilter === "unknown" && quote.net == null);
     return byText && byCategory;
   });
 }
 function offers() {
-  const tabs = [["all", "Все"], ["profit", "С прибылью"], ["unknown", "Без оценки"]];
+  const tabs = isTron() ? [] : [["all", "Все"], ["profit", "С прибылью"], ["unknown", "Без оценки"]];
   return `${sectionBanner("Лоты", "Объявления по фильтрам выбранного профиля.", data.active ? scanner() : "")}
     <section class="card"><div class="toolbar"><input id="lot-search" class="search" type="search" placeholder="Название, ID или страна" aria-label="Поиск по лотам" value="${esc(search)}">
-    <div class="tabs" aria-label="Фильтр истории">${tabs.map(([key, label]) => `<button type="button" data-offer-filter="${key}" aria-pressed="${offerFilter === key}">${label}</button>`).join("")}</div></div>
+    ${tabs.length ? `<div class="tabs" aria-label="Фильтр истории">${tabs.map(([key, label]) => `<button type="button" data-offer-filter="${key}" aria-pressed="${offerFilter === key}">${label}</button>`).join("")}</div>` : ""}</div>
     <div id="all-offers">${list(filteredOffers())}</div></section>`;
 }
 function rubInput(value) {
@@ -197,22 +208,23 @@ function formCard(title, symbol, fields) {
 }
 function filtersPage() {
   const r = data.rules;
-  const header = sectionBanner("Фильтры", r ? `Категория: ${data.category_label || "Telegram"}` : "Сначала подключи профиль LZT.");
-  if (!r) return `${header}<section class="card empty"><p>Сначала добавь профиль LZT.</p><br>${button("Профили", "user", 'data-view="profiles"', "primary")}</section>`;
+  const header = sectionBanner("Фильтры", r ? `${marketLabel()} · ${data.category_label || "Telegram"}` : "Сначала подключи профиль площадки.");
+  if (!r) return header;
+  const tron = isTron();
   const minMax = `<div class="field-row">${field("price_min", "Закупка от, ₽", rubInput(r.price_min), "", true)}
       ${field("price_max", "Закупка до, ₽", rubInput(r.price_max), "", true)}</div>`;
   return `${header}<form id="filters-form"><div class="form-grid">
-    ${formCard("Поиск лотов", "sliders", (telegramCategory() ? field("countries", "Страны", r.countries.join(", "), "Коды через запятую, например US, KZ.") : "") +
-       field("origins", "Происхождение", r.origins.join(", "), (telegramCategory() ? "self_registration, personal, autoreg" : "personal, autoreg")) +
+    ${formCard("Поиск лотов", "sliders", (telegramCategory() ? field("countries", "Страны", r.countries.join(", ") || (tron ? "*" : ""), tron ? "Коды стран через запятую. * для всех стран." : "Коды через запятую, например US, KZ.") : "") +
+       (tron ? "" : field("origins", "Происхождение", r.origins.join(", "), (telegramCategory() ? "self_registration, personal, autoreg" : "personal, autoreg"))) +
        field("sellers", "ID продавцов", r.sellers.join(", ") || "*", "* для всех продавцов.") +
        field("keywords", "Слова в названии", r.keywords.join(", ") || "*", "* для поиска без ключевых слов."))}
-    ${formCard("Цена и прибыль", "chart", minMax +
+    ${formCard(tron ? "Цена с комиссией" : "Цена и прибыль", "chart", minMax + (tron ? "" :
        field("min_profit", "Минимальная прибыль, ₽", rubInput(r.min_profit), "", true) +
        field("fee", "Сбор с продажи, %", rubInput(r.fee), "Укажи свою ставку для расчёта чистой прибыли.", true) +
-       field("extra", "Дополнительные расходы, ₽", rubInput(r.extra), "", true))}
+       field("extra", "Дополнительные расходы, ₽", rubInput(r.extra), "", true)))}
     ${formCard("Уведомления", "antenna", field("interval", "Интервал, сек", r.interval, "От 30 до 3600 секунд.", true) +
        field("alerts", "Уведомлений за проверку", r.alerts, "От 1 до 10.", true))}
-    ${formCard("Сравнение цен", "layers", field("comparables", "Минимум похожих лотов", r.comparables, "Предложения разных продавцов, от 2 до 10.", true) +
+    ${tron ? "" : formCard("Сравнение цен", "layers", field("comparables", "Минимум похожих лотов", r.comparables, "Предложения разных продавцов, от 2 до 10.", true) +
        `<label class="toggle-row"><span>Только с расчётной прибылью</span><input name="only_profitable" type="checkbox" ${r.only_profitable ? "checked" : ""}></label>`)}
     </div><div class="form-bottom"><button class="btn primary" type="submit">${icon("check")}Сохранить</button><p class="form-error" id="form-error" role="alert"></p></div>
     </form>`;
@@ -225,11 +237,14 @@ function profiles() {
       profile.connected ? "next" : "plus", `data-action="profile" data-alias="${esc(profile.alias)}"`,
       profile.connected ? "compact" : "compact primary"
     );
-    return `<article class="card profile-row"><div class="profile-row-main"><span class="avatar">${esc(profile.alias.slice(0, 2))}</span><div><b>${esc(profile.label || profile.alias)}</b><small>${esc(profile.connected ? profile.alias : "Профиль из настроек запуска")}</small></div></div>${action}</article>`;
+    return `<article class="card profile-row"><div class="profile-row-main"><span class="avatar">${esc(profile.alias.slice(0, 2))}</span><div><b>${esc(profile.label || profile.alias)}</b><small>${esc(marketLabel(profile))} · ${esc(profile.connected ? profile.alias : "Профиль из настроек запуска")}</small></div></div>${action}</article>`;
   });
-  return `${sectionBanner("Профили LZT", "Выбери профиль для мониторинга, баланса и настроек.", button("Добавить профиль", "plus", 'data-action="add-profile"', "primary compact"))}
-    ${data.active ? `<section class="card profile-row side-note"><p>Баланс ${esc(profileLabel())} · <strong>${esc(rub(balance.value))}</strong>${balance.error ? `<br>${esc(balance.error)}` : ""}</p>${button("Обновить", "scan", 'data-action="balance"', "ghost compact")}</section>` : ""}
-    <div class="profile-list">${rows.join("") || '<div class="card empty">Профилей пока нет. Подключи свой API-токен LZT в чате бота.</div>'}</div>
+  const addButtons = `<div class="profile-add">${button("LZT", "plus", 'data-action="add-profile" data-market="lzt"', "primary compact")}
+    ${button("TronAccs", "plus", 'data-action="add-profile" data-market="tronaccs"', "primary compact")}</div>`;
+  return `${sectionBanner("Профили", "Добавь площадку по API-токену.", addButtons)}
+    ${data.active ? `<section class="card profile-row side-note balance-row"><p>Баланс ${esc(profileLabel())} · <strong>${esc(rub(balance.value))}</strong>${balance.error ? `<br>${esc(balance.error)}` : ""}</p>
+      <div class="profile-add">${button("Обновить", "scan", 'data-action="balance"', "ghost compact")}${button("Мои объявления", "layers", 'data-action="own"', "ghost compact")}</div></section>` : ""}
+    <div class="profile-list">${rows.join("") || '<div class="card empty">Профилей пока нет.</div>'}</div>
     ${isDemo ? '<p class="side-note">В Telegram здесь будут профили, которые ты подключил в боте.</p>' : ""}`;
 }
 
@@ -300,17 +315,51 @@ function showLot(id) {
   const entry = data?.offers.find(item => String(item.lot.id) === id);
   if (!entry) return;
   const {lot, quote} = entry;
+  const tron = isTron();
   const dialog = document.querySelector("#detail");
-  dialog.innerHTML = `<div class="detail-header"><div><h2>${esc(lot.title)}</h2><p>${esc(lot.country || data.category_label || "Telegram")} · #${esc(lot.id)} · ${esc(sourceName(lot))}</p></div>
+  dialog.innerHTML = `<div class="detail-header"><div><h2>${esc(lot.title)}</h2><p>${esc(lot.country || data.category_label || "Telegram")} · #${esc(lot.id)} · ${esc(tron ? marketLabel() : sourceName(lot))}</p></div>
     <button type="button" class="close" data-action="close" aria-label="Закрыть">${icon("close")}</button></div>
     <div class="detail-body">
-      ${facts([["Цена лота", rub(lot.cents)], ["Минимум среди аналогов", rub(quote.minimum)], ["Оценка выставления", rub(quote.proposed)],
+      ${facts(tron ? [["Цена с комиссией", rub(lot.cents)]] : [["Цена лота", rub(lot.cents)], ["Минимум среди аналогов", rub(quote.minimum)], ["Оценка выставления", rub(quote.proposed)],
         ["Расчётная прибыль", rub(quote.net, true)], ["Похожие предложения", String(quote.count)], ["Формат выдачи", lot.delivery || "Уточнить"]])}
-      <div class="detail-actions">${button("Открыть на LZT", "route", `data-action="open" data-id="${esc(lot.id)}"`, "primary")}
-        ${button("Черновик", "text", `data-action="draft" data-id="${esc(lot.id)}"`, "ghost")}</div>
+      <div class="detail-actions">${button(`Открыть на ${marketLabel()}`, "route", `data-action="open" data-id="${esc(lot.id)}"`, "primary")}
+        ${tron ? "" : button("Черновик", "text", `data-action="draft" data-id="${esc(lot.id)}"`, "ghost")}</div>
       <p class="draft" id="draft-text" hidden></p>
     </div>`;
   dialog.showModal();
+}
+async function showOwn(target) {
+  if (isDemo) return notice("Объявления доступны внутри Telegram.");
+  const alias = data.active;
+  const dialog = document.querySelector("#detail");
+  const after = target.dataset.after;
+  const params = new URLSearchParams({alias});
+  if (after) params.set("after", after);
+  target.disabled = true;
+  const header = `<div class="detail-header"><div><h2>Мои объявления</h2><p>${esc(marketLabel())} · ${esc(profileLabel())}</p></div>
+    <button type="button" class="close" data-action="close" aria-label="Закрыть">${icon("close")}</button></div>`;
+  if (!dialog.open) {
+    dialog.innerHTML = `${header}<p class="empty">Загружаем объявления…</p>`;
+    dialog.showModal();
+  }
+  try {
+    const result = await request(`own?${params}`);
+    if (data.active !== alias || result.alias !== alias || !dialog.open || !target.isConnected) return;
+    const rows = result.items.map(lot => `
+      <button type="button" class="offer-row single-price" data-action="open" data-id="${esc(lot.id)}">
+        <span class="offer-identity"><span><span class="offer-title">${esc(lot.title)}</span>
+        <span class="offer-meta">#${esc(lot.id)} · ${esc(lot.category)} · ${esc(lot.status)}</span></span></span>
+        <span class="offer-column"><b class="num">${esc(lot.price)}</b></span>${icon("route")}
+      </button>`).join("");
+    dialog.innerHTML = `${header}<div class="detail-body">${rows || '<p class="empty">На этой странице объявлений нет.</p>'}
+      <div class="detail-actions">${after ? button("К началу", "scan", 'data-action="own"', "ghost") : ""}
+      ${result.after ? button("Дальше", "next", `data-action="own" data-after="${esc(result.after)}"`, "primary") : ""}</div></div>`;
+  } catch (error) {
+    if (dialog.open && target.isConnected) {
+      dialog.innerHTML = `${header}<div class="detail-body"><p class="empty">${esc(error.message)}</p>
+        ${button("Повторить", "scan", 'data-action="own"', "ghost")}</div>`;
+    }
+  } finally { target.disabled = false; }
 }
 async function action(key, target) {
   if (key === "reload") return refresh();
@@ -318,16 +367,18 @@ async function action(key, target) {
   if (key === "add-profile") {
     const username = data?.bot_username;
     if (isDemo || !/^[A-Za-z0-9_]{5,32}$/.test(username || "")) {
-      return notice("В чате бота выбери «Профили LZT» → «Добавить по токену».");
+      return notice("В чате бота открой «Профили» и выбери площадку.");
     }
-    return tg.openTelegramLink(`https://t.me/${username}?start=add_lzt`);
+    const start = target.dataset.market === "tronaccs" ? "add_tron" : "add_lzt";
+    return tg.openTelegramLink(`https://t.me/${username}?start=${start}`);
   }
+  if (key === "own") return showOwn(target);
   if (key === "balance") { await loadBalance(); return notice(balance.error || "Баланс обновлён."); }
   if (key === "open") {
     if (isDemo) return notice("Открытие реальных лотов доступно внутри Telegram.");
     const id = target.dataset.id;
     if (!/^\d{1,16}$/.test(id)) return;
-    const url = `https://lzt.market/${id}`;
+    const url = isTron() ? `https://tronaccs.market/telegram/${id}` : `https://lzt.market/${id}`;
     if (tg?.openLink) tg.openLink(url);
     else window.open(url, "_blank", "noopener,noreferrer");
     return;
@@ -346,7 +397,7 @@ async function action(key, target) {
     } finally { target.disabled = false; }
     return;
   }
-  if (!data?.active && key !== "profile") { navigate("profiles"); notice("Сначала подключи профиль LZT."); return; }
+  if (!data?.active && key !== "profile") { navigate("profiles"); notice("Сначала подключи профиль площадки."); return; }
   if (key === "profile") {
     target.disabled = true;
     try {
@@ -386,7 +437,9 @@ async function action(key, target) {
 
 function readRules(form) {
   const data = Object.fromEntries(new FormData(form).entries());
-  data.only_profitable = form.elements.only_profitable.checked ? "да" : "нет";
+  if (form.elements.only_profitable) {
+    data.only_profitable = form.elements.only_profitable.checked ? "да" : "нет";
+  }
   return data;
 }
 function demoUpdateRules(values) {

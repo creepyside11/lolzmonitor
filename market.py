@@ -1,3 +1,4 @@
+import asyncio
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -6,6 +7,8 @@ from statistics import median
 import httpx
 
 API = "https://api.lzt.market"
+TRON_API = "https://system-api.tronaccs.market"
+TRON_CATEGORY = "telegram"
 RUB_CODES = {"rub", "rur", "₽"}
 CATEGORIES = {
     "telegram": ("Telegram", 24), "supercell": ("Supercell", 15),
@@ -26,8 +29,9 @@ CATEGORY_NAMES = {number: label for label, number in CATEGORIES.values() if numb
 OWN_STATES = {
     "active": "В продаже", "paid": "Продано", "sold": "Продано",
     "closed": "Закрыто", "deleted": "Удалено", "draft": "Черновик",
-    "awaiting": "Ожидает публикации", "checking": "На проверке",
+    "awaiting": "Ожидает публикации", "checking": "На проверке", "on_market": "В продаже",
 }
+TRON_UNAVAILABLE_FILTERS = {"origins", "min_profit", "fee", "extra", "comparables", "only_profitable"}
 
 ORIGINS = {"self_registration", "personal", "autoreg"}
 ORIGIN_LABELS = {
@@ -117,10 +121,10 @@ def entries(raw, convert, optional=False, limit=20):
     return parts
 
 
-def change_setting(rules, key, raw):
+def change_setting(rules, key, raw, market="lzt"):
     raw = raw.strip()
     if key == "countries":
-        value = entries(raw, str.upper, limit=5)
+        value = entries(raw, str.upper, optional=market == "tronaccs", limit=5)
         if not all(re.fullmatch(r"[A-Z]{2}", code) for code in value):
             raise ValueError("Используй двухбуквенные коды стран, например US,KZ.")
     elif key == "origins":
@@ -227,10 +231,10 @@ def parse_lot(item, country, category="telegram"):
     return Lot(lot_id, title, price, country, origin, seller_id, delivery_kind(item, title), age_band, warranty)
 
 
-def matches(lot, rules):
+def matches(lot, rules, market="lzt"):
     return (
         rules["price_min"] <= lot.cents <= rules["price_max"]
-        and lot.origin in rules["origins"]
+        and (market == "tronaccs" or lot.origin in rules["origins"])
         and (not rules["sellers"] or lot.seller in rules["sellers"])
         and all(word in lot.title.casefold() for word in rules["keywords"])
     )
@@ -296,40 +300,48 @@ class OwnListing:
     status: str
 
 
-def listing_rows(data):
+def listing_rows(data, label="LZT"):
     items = data.get("items")
     if isinstance(items, dict):
         items = items.values()
     elif not isinstance(items, list):
-        raise MarketError("LZT вернул объявления в неизвестном формате.")
+        raise MarketError(f"{label} вернул объявления в неизвестном формате.")
     return [item for item in items if isinstance(item, dict)]
 
 
 class Market:
+    api = API
+    label = "LZT"
+    categories = CATEGORIES
+
     def __init__(self, http):
         self.http = http
+
+    @staticmethod
+    def item_url(lot_id):
+        return f"https://lzt.market/{lot_id}"
 
     async def get(self, token, resource, params=None):
         try:
             response = await self.http.get(
-                API + resource, params=params,
+                self.api + resource, params=params,
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             )
         except httpx.RequestError as exc:
-            raise MarketError("LZT не отвечает. Повтори попытку позже.") from exc
+            raise MarketError(f"{self.label} не отвечает. Повтори попытку позже.") from exc
 
         if response.status_code in {401, 403}:
-            raise MarketError("LZT отклонил API-токен или доступ к этому разделу.")
+            raise MarketError(f"{self.label} отклонил API-токен или доступ к этому разделу.")
         if response.status_code == 429:
-            raise MarketError("LZT ограничил частоту запросов. Увеличь интервал проверки.")
+            raise MarketError(f"{self.label} ограничил частоту запросов. Увеличь интервал проверки.")
         if not response.is_success:
-            raise MarketError(f"LZT вернул ошибку HTTP {response.status_code}.")
+            raise MarketError(f"{self.label} вернул ошибку HTTP {response.status_code}.")
         try:
             data = response.json()
         except ValueError as exc:
-            raise MarketError("LZT вернул ответ в неожиданном формате.") from exc
+            raise MarketError(f"{self.label} вернул ответ в неожиданном формате.") from exc
         if not isinstance(data, dict) or data.get("error") or data.get("errors"):
-            raise MarketError("LZT отклонил запрос. Проверь токен и параметры фильтра.")
+            raise MarketError(f"{self.label} отклонил запрос. Проверь токен и параметры фильтра.")
         return data
 
     async def profile(self, token):
@@ -380,6 +392,16 @@ class Market:
         parsed = [parse_lot(item, country, category) for item in listing_rows(data)]
         return [lot for lot in parsed if lot is not None]
 
+    async def catalog_batches(self, token, rules):
+        category = rules["category"]
+        countries = rules["countries"] if category == "telegram" else [""]
+        for country in countries:
+            recent, low = await asyncio.gather(
+                self.listings(token, country, rules["origins"], "pdate_to_down", category),
+                self.listings(token, country, rules["origins"], "price_to_up", category),
+            )
+            yield recent, list({lot.id: lot for lot in [*recent, *low]}.values())
+
     async def own_listings(self, token, after=None):
         params = {"order_by": "pdate_to_down"}
         if after is not None:
@@ -392,17 +414,7 @@ class Market:
                 continue
             category_id = positive_int(item.get("category_id"))
             category = CATEGORY_NAMES.get(category_id) or short_text(item.get("category_title"), 35)
-            currency = short_text(first_value(item, "price_currency", "currency"), 8)
-            cents = minor_units(item.get("price"))
-            if currency and currency.casefold() not in RUB_CODES:
-                price = "—" if cents is None else f"{Decimal(cents) / 100:g} {currency.upper()}"
-            else:
-                price = rub(cents)
-            state = short_text(first_value(item, "item_state", "status"), 24).casefold()
-            rows[lot_id] = OwnListing(
-                lot_id, short_text(item.get("title"), 85) or f"Лот #{lot_id}",
-                category or "Категория не указана", price, OWN_STATES.get(state, "Статус не указан"),
-            )
+            rows[lot_id] = own_listing(item, lot_id, category or "Категория не указана")
         pagination = data.get("pagination") if isinstance(data.get("pagination"), dict) else {}
         cursor = first_value(data, "next_cursor", "nextCursor", "next_after", "nextAfter", "nextPage")
         if cursor is None:
@@ -410,3 +422,91 @@ class Market:
         if not isinstance(cursor, (int, str)) or isinstance(cursor, bool) or len(str(cursor)) > 250:
             cursor = None
         return list(rows.values()), str(cursor) if cursor is not None and str(cursor) != after else None
+
+
+def own_listing(item, lot_id, category):
+    currency = short_text(first_value(item, "price_currency", "currency"), 8)
+    cents = minor_units(item.get("price"))
+    if currency and currency.casefold() not in RUB_CODES:
+        price = "—" if cents is None else f"{Decimal(cents) / 100:g} {currency.upper()}"
+    else:
+        price = rub(cents)
+    state = short_text(first_value(item, "item_state", "status"), 24).casefold()
+    return OwnListing(
+        lot_id, short_text(item.get("title"), 85) or f"Лот #{lot_id}",
+        category, price, OWN_STATES.get(state, "Статус не указан"),
+    )
+
+
+class TronAccsMarket(Market):
+    api = TRON_API
+    label = "TronAccs"
+    categories = {TRON_CATEGORY: CATEGORIES[TRON_CATEGORY]}
+
+    @staticmethod
+    def item_url(lot_id):
+        return f"https://tronaccs.market/telegram/{lot_id}"
+
+    async def get(self, token, resource, params=None):
+        data = await super().get(token, resource, params)
+        if data.get("status") != "ok":
+            raise MarketError("TronAccs отклонил запрос. Проверь токен и его права.")
+        return data
+
+    async def get_profile(self, token):
+        data = await self.get(token, "/me")
+        user = data.get("user")
+        if not isinstance(user, dict):
+            raise MarketError("TronAccs вернул профиль в неизвестном формате.")
+        name = short_text(user.get("username"), 64)
+        user_id = positive_int(user.get("user_id"))
+        currency = short_text(user.get("currency")).casefold()
+        balance = minor_units(user.get("balance")) if currency in RUB_CODES else None
+        account = f"id:{user_id}" if user_id else f"username:{name.casefold()}" if name else None
+        return MarketProfile(name or "Профиль TronAccs", balance, f"tronaccs:{account}" if account else None)
+
+    async def recent_listings(self, token, rules):
+        params = {
+            "category": TRON_CATEGORY, "orderBy": "time_add", "orderType": "DESC",
+            "priceFrom": rules["price_min"] / 100, "priceTo": rules["price_max"] / 100,
+        }
+        lots = {}
+        for page in range(1, 4):
+            data = await self.get(token, "/items", {**params, "page": page})
+            items = listing_rows(data, self.label)
+            if not items:
+                break
+            for item in items:
+                lot_id = positive_int(item.get("item_id"))
+                cost = minor_units(first_value(item, "price_fees", "price"))
+                country = short_text(first_value(item, "telegram_counrty", "telegram_country")).upper()
+                if not re.fullmatch(r"[A-Z]{2}", country):
+                    country = ""
+                if (
+                    lot_id is None or not cost
+                    or short_text(item.get("price_currency")).casefold() not in RUB_CODES
+                    or item.get("category") not in (None, TRON_CATEGORY)
+                    or (rules["countries"] and country not in rules["countries"])
+                ):
+                    continue
+                title = short_text(item.get("title")) or f"Лот {lot_id}"
+                lots.setdefault(lot_id, Lot(
+                    lot_id, title, cost, country, "", positive_int(item.get("seller_id")), "",
+                ))
+        return list(lots.values())
+
+    async def catalog_batches(self, token, rules):
+        yield await self.recent_listings(token, rules), []
+
+    async def own_listings(self, token, after=None):
+        page = positive_int(after) or 1
+        data = await self.get(token, "/me/items", {
+            "category": TRON_CATEGORY, "page": page, "orderBy": "time_add", "orderType": "DESC",
+        })
+        items = listing_rows(data, self.label)
+        rows = {}
+        for item in items:
+            lot_id = positive_int(item.get("item_id"))
+            if lot_id is not None:
+                rows[lot_id] = own_listing(item, lot_id, category_title(TRON_CATEGORY))
+        return list(rows.values()), str(page + 1) if items else None

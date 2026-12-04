@@ -19,8 +19,8 @@ from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 from market import (
-    CATEGORIES, FIELDS, ORIGIN_LABELS, Market, MarketError, category_title, change_setting, matches,
-    positive_int, quote_for, rub, short_text, switch_category,
+    FIELDS, ORIGIN_LABELS, TRON_UNAVAILABLE_FILTERS, Market, MarketError, TronAccsMarket,
+    category_title, change_setting, matches, positive_int, quote_for, rub, short_text, switch_category,
 )
 from storage import Store
 from miniapp import start_web
@@ -28,6 +28,8 @@ from miniapp import start_web
 LOG = logging.getLogger("lzt_monitor")
 ROOT = Path(__file__).resolve().parent
 MAX_PROFILES = 10
+TOKEN_ACTIONS = {"add-token": "lzt", "add-tron-token": "tronaccs"}
+MARKET_CLASSES = {"lzt": Market, "tronaccs": TronAccsMarket}
 
 
 def button(text, data):
@@ -39,7 +41,7 @@ def keyboard(rows):
 
 
 MENU = keyboard([
-    [button("👤 Профили LZT", "accounts"), button("💰 Баланс", "balance")],
+    [button("👤 Профили", "accounts"), button("💰 Баланс", "balance")],
     [button("🗂 Категории", "categories"), button("📋 Мои объявления", "own")],
     [button("⚙️ Фильтры и сборы", "settings"), button("🔎 Проверить лоты", "scan")],
     [button("📡 Мониторинг", "monitor"), button("🕒 Последние лоты", "history")],
@@ -64,6 +66,7 @@ class Tracker:
     def __init__(self, owner, tokens, store, ai_key, ai_model, web_url):
         self.owner = owner
         self.tokens = {**tokens, **store.saved_tokens()}
+        self.tronaccs_profiles = store.tronaccs_profiles()
         self.store = store
         self.ai_key = ai_key
         self.ai_model = ai_model
@@ -71,6 +74,7 @@ class Tracker:
         self.web_runner = None
         self.http = None
         self.market = None
+        self.tronaccs = None
         self.task = None
         self.pending_input = None
         self.own_view = None
@@ -81,15 +85,16 @@ class Tracker:
     async def start(self, app):
         self.http = httpx.AsyncClient(timeout=12, follow_redirects=False)
         self.market = Market(self.http)
+        self.tronaccs = TronAccsMarket(self.http)
         self.web_runner = await start_web(self, app.bot, app.bot.token)
         LOG.warning("Веб-интерфейс слушает порт %s.", os.getenv("PORT", "3000"))
         self.task = asyncio.create_task(self.watch(app.bot), name="market-monitor")
         await app.bot.set_my_commands([
             BotCommand("start", "Главное меню"),
-            BotCommand("accounts", "Профили LZT"),
+            BotCommand("accounts", "Профили LZT и TronAccs"),
             BotCommand("balance", "Баланс выбранного профиля"),
             BotCommand("categories", "Категории мониторинга"),
-            BotCommand("myads", "Мои объявления LZT"),
+            BotCommand("myads", "Мои объявления"),
             BotCommand("settings", "Фильтры, сборы и прибыль"),
             BotCommand("scan", "Проверить новые объявления"),
             BotCommand("draft", "Черновик по ID лота"),
@@ -133,8 +138,22 @@ class Tracker:
     def selected(self):
         alias = self.store.active()
         if alias is None or alias not in self.tokens:
-            raise MarketError("Подключи или выбери профиль в «Профили LZT».")
+            raise MarketError("Подключи или выбери профиль в разделе «Профили».")
         return alias
+
+    def market_key(self, alias):
+        return "tronaccs" if alias in self.tronaccs_profiles else "lzt"
+
+    def market_for(self, alias):
+        return self.tronaccs if self.market_key(alias) == "tronaccs" else self.market
+
+    def filter_fields(self, alias, rules):
+        blocked = set()
+        if rules["category"] != "telegram":
+            blocked.add("countries")
+        if self.market_key(alias) == "tronaccs":
+            blocked.update(TRON_UNAVAILABLE_FILTERS)
+        return [key for key in FIELDS if key not in blocked]
 
     async def command(self, update, context):
         if not self.authorized(update):
@@ -149,8 +168,9 @@ class Tracker:
         self.pending_input = None
         if command == "/start":
             await self.set_web_button(context.bot)
-            if context.args == ["add_lzt"]:
-                action = "add-token"
+            action = {
+                ("add_lzt",): "add-token", ("add_tron",): "add-tron-token",
+            }.get(tuple(context.args), action)
         await self.dispatch(update, context.bot, action)
 
     async def callback(self, update, context):
@@ -169,12 +189,12 @@ class Tracker:
             await self.reply(update, "Выбери действие в меню.", MENU)
             return
         alias, key = self.pending_input
-        if key == "token":
-            await self.connect_token(update)
+        if key in TOKEN_ACTIONS:
+            await self.connect_token(update, TOKEN_ACTIONS[key])
             return
         rules = self.store.get_rules(alias)
         try:
-            changed = change_setting(rules, key, update.effective_message.text)
+            changed = change_setting(rules, key, update.effective_message.text, self.market_key(alias))
         except (ValueError, OverflowError) as exc:
             message = str(exc)
             if not message or message.startswith("invalid literal"):
@@ -191,14 +211,15 @@ class Tracker:
                 await self.reply(update, "📊 LolzMonitor · мониторинг и оценка цен", MENU)
             elif action == "accounts":
                 await self.show_accounts(update)
-            elif action == "add-token":
-                self.pending_input = (None, "token")
-                await self.reply(update, "Пришли API-токен LZT одним сообщением. Отмена — /cancel.")
+            elif action in TOKEN_ACTIONS:
+                self.pending_input = (None, action)
+                market_label = MARKET_CLASSES[TOKEN_ACTIONS[action]].label
+                await self.reply(update, f"Пришли API-токен {market_label} одним сообщением. Отмена — /cancel.")
             elif action.startswith("add:"):
                 alias = action.removeprefix("add:")
                 if alias not in self.tokens:
                     raise MarketError("Токен этого профиля отсутствует в настройках запуска.")
-                name, balance = await self.market.profile(self.tokens[alias])
+                name, balance = await self.market_for(alias).profile(self.tokens[alias])
                 self.store.add(alias, name)
                 await self.reply(update, f"Подключён профиль {name}.\nБаланс: {rub(balance)}", MENU)
             elif action.startswith("use:"):
@@ -209,17 +230,18 @@ class Tracker:
                 await self.reply(update, f"Выбран профиль {alias}.", MENU)
             elif action == "balance":
                 alias = self.selected()
-                name, balance = await self.market.profile(self.tokens[alias])
-                text = f"Профиль {name}\nДоступный баланс: {rub(balance)}"
+                market = self.market_for(alias)
+                name, balance = await market.profile(self.tokens[alias])
+                text = f"{market.label} · {name}\nДоступный баланс: {rub(balance)}"
                 if balance is None:
-                    text += "\nLZT не вернул распознаваемый баланс в рублях."
+                    text += f"\n{market.label} не вернул распознаваемый баланс в рублях."
                 await self.reply(update, text, MENU)
             elif action == "categories":
                 await self.show_categories(update, self.selected())
             elif action.startswith("category:"):
                 alias = self.selected()
                 category = action.removeprefix("category:")
-                if category not in CATEGORIES:
+                if category not in self.market_for(alias).categories:
                     raise MarketError("Категория не найдена.")
                 async with self.scan_lock:
                     rules = self.store.get_rules(alias)
@@ -241,11 +263,14 @@ class Tracker:
                 if key not in FIELDS:
                     raise MarketError("Такой настройки нет.")
                 alias = self.selected()
-                if key == "countries" and self.store.get_rules(alias)["category"] != "telegram":
-                    raise MarketError("Фильтр по странам доступен для Telegram.")
+                rules = self.store.get_rules(alias)
+                if key not in self.filter_fields(alias, rules):
+                    raise MarketError("Этот фильтр недоступен для выбранной площадки или категории.")
                 self.pending_input = (alias, key)
                 help_text = FIELDS[key][1]
-                if key == "origins" and self.store.get_rules(alias)["category"] != "telegram":
+                if key == "countries" and self.market_key(alias) == "tronaccs":
+                    help_text += " Введи * для всех стран."
+                if key == "origins" and rules["category"] != "telegram":
                     help_text = "Укажи происхождение через запятую. Доступны personal и autoreg."
                 await self.reply(update, help_text)
             elif action == "monitor":
@@ -262,7 +287,13 @@ class Tracker:
             elif action == "history":
                 await self.show_history(update, self.selected())
             elif action.startswith("draft:"):
-                await self.show_draft(update, self.selected(), action.removeprefix("draft:"))
+                reference = action.removeprefix("draft:")
+                alias, separator, raw_id = reference.partition(":")
+                if not separator:
+                    alias, raw_id = self.selected(), reference
+                if alias not in self.tokens:
+                    raise MarketError("Этот профиль больше не доступен.")
+                await self.show_draft(update, alias, raw_id)
             else:
                 await self.reply(update, "Открой главное меню.", MENU)
         except MarketError as exc:
@@ -271,7 +302,7 @@ class Tracker:
     async def show_accounts(self, update):
         active = self.store.active()
         connected = {row["alias"]: row["label"] for row in self.store.profiles()}
-        rows = [[button("➕ Добавить по токену", "add-token")]]
+        rows = [[button("➕ LZT", "add-token"), button("➕ TronAccs", "add-tron-token")]]
         for alias in sorted(self.tokens):
             if alias in connected:
                 prefix = "✓ " if alias == active else ""
@@ -281,10 +312,11 @@ class Tracker:
         rows.append([button("🏠 В меню", "menu")])
         text = "Выбери профиль для баланса, настроек и истории."
         if not self.tokens:
-            text = "Нажми «Добавить по токену», чтобы подключить первый профиль LZT."
+            text = "Выбери площадку и пришли её API-токен."
         await self.reply(update, text, keyboard(rows))
 
-    async def connect_token(self, update):
+    async def connect_token(self, update, market_key):
+        market = self.tronaccs if market_key == "tronaccs" else self.market
         source = update.effective_message
         token = re.sub(r"^Bearer\s+", "", source.text.strip(), flags=re.IGNORECASE)
         deletion_note = ""
@@ -294,46 +326,53 @@ class Tracker:
             deletion_note = "\nУдали сообщение с токеном из чата."
 
         if not re.fullmatch(r"[!-~]{8,512}", token):
-            await self.reply(update, "Нужен API-токен LZT без пробелов. Пришли его ещё раз." + deletion_note)
+            await self.reply(update, f"Нужен API-токен {market.label} без пробелов. Пришли его ещё раз." + deletion_note)
             return
         try:
-            profile = await self.market.get_profile(token)
+            profile = await market.get_profile(token)
             if profile.identity is None:
-                raise MarketError("LZT не вернул имя или ID профиля. Проверь права токена.")
+                raise MarketError(f"{market.label} не вернул имя или ID профиля. Проверь права токена.")
             alias = self.store.alias_for_identity(profile.identity)
             if alias is None:
-                alias = next((name for name, known in self.tokens.items() if known == token), None)
+                alias = next((name for name, known in self.tokens.items()
+                              if self.market_key(name) == market_key and known == token), None)
             if alias not in self.tokens and len(self.tokens) >= MAX_PROFILES:
                 raise MarketError(f"Достигнут лимит в {MAX_PROFILES} подключённых профилей.")
             if alias is None:
                 used = set(self.tokens) | {row["alias"] for row in self.store.profiles()}
-                alias = next(f"LZT_{index}" for index in count(1) if f"LZT_{index}" not in used)
+                prefix = "TRON" if market_key == "tronaccs" else "LZT"
+                alias = next(f"{prefix}_{index}" for index in count(1) if f"{prefix}_{index}" not in used)
             self.store.save_token(alias, profile.name, profile.identity, token)
         except MarketError as exc:
             await self.reply(update, str(exc) + deletion_note)
             return
         except (OSError, ValueError, sqlite3.Error) as exc:
-            LOG.error("Не удалось сохранить токен LZT: %s", type(exc).__name__)
+            LOG.error("Не удалось сохранить API-токен: %s", type(exc).__name__)
             await self.reply(update, "Не удалось сохранить профиль. Проверь доступность папки данных." + deletion_note)
             return
         self.tokens[alias] = token
+        if market_key == "tronaccs":
+            self.tronaccs_profiles.add(alias)
         self.pending_input = None
+        self.own_view = None
         self.next_scan.pop(alias, None)
         self.last_error.pop(alias, None)
-        await self.reply(update, f"Подключён профиль {profile.name}.\nБаланс: {rub(profile.balance)}" + deletion_note, MENU)
+        await self.reply(update, f"Подключён профиль {profile.name} на {market.label}.\nБаланс: {rub(profile.balance)}" + deletion_note, MENU)
 
     async def show_categories(self, update, alias):
         current = self.store.get_rules(alias)["category"]
+        market = self.market_for(alias)
         items = [button(f"{'✅ ' if category == current else ''}{name}", f"category:{category}")
-                 for category, (name, _category_id) in CATEGORIES.items()]
+                 for category, (name, _category_id) in market.categories.items()]
         rows = [items[i:i + 2] for i in range(0, len(items), 2)]
         rows.append([button("⚙️ Фильтры категории", "settings"), button("🏠 В меню", "menu")])
-        await self.reply(update, f"🗂 Категории LZT\nПрофиль {alias} · {category_title(current)}", keyboard(rows))
+        await self.reply(update, f"🗂 Категории {market.label}\nПрофиль {alias} · {category_title(current)}", keyboard(rows))
 
     async def show_own_listings(self, update, alias, page=1, reset=False):
         page_size = 6
+        market = self.market_for(alias)
         if reset or self.own_view is None or self.own_view["alias"] != alias:
-            items, cursor = await self.market.own_listings(self.tokens[alias])
+            items, cursor = await market.own_listings(self.tokens[alias])
             self.own_view = {"alias": alias, "items": items, "cursor": cursor}
             page = 1
 
@@ -341,7 +380,7 @@ class Tracker:
         page = min(page, len(view["items"]) // page_size + 1)
         start = (page - 1) * page_size
         while start + page_size > len(view["items"]) and view["cursor"] is not None:
-            incoming, cursor = await self.market.own_listings(self.tokens[alias], view["cursor"])
+            incoming, cursor = await market.own_listings(self.tokens[alias], view["cursor"])
             seen = {lot.id for lot in view["items"]}
             extra = [lot for lot in incoming if lot.id not in seen]
             view["items"].extend(extra)
@@ -352,13 +391,13 @@ class Tracker:
             page = (total + page_size - 1) // page_size
             start = (page - 1) * page_size
         page_items = view["items"][start:start + page_size]
-        text = f"📋 Мои объявления · {alias}\nСтраница {page}"
+        text = f"📋 Мои объявления · {market.label} · {alias}\nСтраница {page}"
         if not page_items:
             text += "\n\n📭 Объявлений пока нет."
         rows = []
         for lot in page_items:
             text += f"\n\n#{lot.id} · {lot.title}\n{lot.category} · {lot.price} · {lot.status}"
-            rows.append([InlineKeyboardButton(f"↗ Открыть #{lot.id}", url=f"https://lzt.market/{lot.id}")])
+            rows.append([InlineKeyboardButton(f"↗ Открыть #{lot.id}", url=market.item_url(lot.id))])
         pager = []
         if page > 1:
             pager.append(button("⬅ Назад", f"own:{page - 1}"))
@@ -371,9 +410,8 @@ class Tracker:
 
     async def show_settings(self, update, alias):
         rules = self.store.get_rules(alias)
-        rows = [[button(f"{label} · {display_setting(rules, name)}"[:95], f"set:{name}")]
-                for name, (label, _) in FIELDS.items()
-                if name != "countries" or rules["category"] == "telegram"]
+        rows = [[button(f"{FIELDS[name][0]} · {display_setting(rules, name)}"[:95], f"set:{name}")]
+                for name in self.filter_fields(alias, rules)]
         rows.append([button("🗂 Категории", "categories"), button("🏠 В меню", "menu")])
         await self.reply(update, f"⚙️ {alias} · {category_title(rules['category'])}\nНажми на параметр, чтобы изменить.", keyboard(rows))
 
@@ -398,10 +436,10 @@ class Tracker:
         if not offers:
             await self.reply(update, "Пока нет лотов в истории. Запусти проверку.", MENU)
             return
-        rows = [[button(f"#{entry['lot']['id']} · {rub(entry['lot']['cents'])}", f"draft:{entry['lot']['id']}")]
+        rows = [[button(f"#{entry['lot']['id']} · {rub(entry['lot']['cents'])}", f"draft:{alias}:{entry['lot']['id']}")]
                 for entry in offers]
         rows.append([button("🏠 В меню", "menu")])
-        await self.reply(update, f"🕒 Последние лоты · {category_title(category)} · {alias}. Нажми на лот для оценки и черновика.", keyboard(rows))
+        await self.reply(update, f"🕒 Последние лоты · {category_title(category)} · {alias}", keyboard(rows))
 
     async def show_draft(self, update, alias, raw_id):
         lot_id = positive_int(raw_id)
@@ -410,9 +448,11 @@ class Tracker:
             await self.reply(update, "Лот должен быть в истории этого профиля. Открой «Последние лоты».", MENU)
             return
 
-        draft = await self.make_draft(entry["lot"])
-        text = self.offer_text(alias, entry) + "\n\nЧерновик к проверке\n" + draft
-        await self.reply(update, text, self.offer_buttons(lot_id, add_draft=False))
+        text = self.offer_text(alias, entry)
+        if self.market_key(alias) == "lzt":
+            draft = await self.make_draft(entry["lot"])
+            text += "\n\nЧерновик к проверке\n" + draft
+        await self.reply(update, text, self.offer_buttons(alias, lot_id, details=False))
 
     async def make_draft(self, lot):
         if self.ai_key:
@@ -453,19 +493,21 @@ class Tracker:
             raise MarketError("OpenAI вернул пустой черновик.")
         return content.strip()[:1200]
 
-    @staticmethod
-    def offer_buttons(lot_id, add_draft=True):
-        rows = [[InlineKeyboardButton("↗ Открыть лот на LZT", url=f"https://lzt.market/{lot_id}")]]
-        if add_draft:
-            rows.append([button("📝 Посмотреть черновик", f"draft:{lot_id}")])
+    def offer_buttons(self, alias, lot_id, details=True):
+        market = self.market_for(alias)
+        rows = [[InlineKeyboardButton(f"↗ Открыть лот на {market.label}", url=market.item_url(lot_id))]]
+        if details and self.market_key(alias) == "lzt":
+            rows.append([button("📝 Посмотреть черновик", f"draft:{alias}:{lot_id}")])
         return keyboard(rows)
 
-    @staticmethod
-    def offer_text(alias, entry):
+    def offer_text(self, alias, entry):
         lot, quote = entry["lot"], entry["quote"]
         status = entry["interest"]
         category = category_title(lot.get("category", "telegram"))
         country = f" · {lot['country']}" if lot.get("country") else ""
+        if self.market_key(alias) == "tronaccs":
+            return (f"🔎 TronAccs · {alias} · {category}{country} · лот #{lot['id']}\n"
+                    f"{lot['title']}\nЦена лота: {rub(lot['cents'])}")
         return (
             f"🔎 {alias} · {category}{country} · лот #{lot['id']}\n"
             f"{lot['title']}\n"
@@ -501,19 +543,14 @@ class Tracker:
         found = new = 0
         token = self.tokens[alias]
         category = rules["category"]
-        countries = rules["countries"] if category == "telegram" else [""]
-        for country in countries:
-            recent, low = await asyncio.gather(
-                self.market.listings(token, country, rules["origins"], "pdate_to_down", category),
-                self.market.listings(token, country, rules["origins"], "price_to_up", category),
-            )
-            pool = list({lot.id: lot for lot in [*recent, *low]}.values())
+        market_key = self.market_key(alias)
+        async for recent, pool in self.market_for(alias).catalog_batches(token, rules):
             for lot in recent:
-                if not matches(lot, rules):
+                if not matches(lot, rules, market_key):
                     continue
                 found += 1
                 quote = quote_for(lot, pool, rules)
-                if rules["only_profitable"] and (quote.net is None or quote.net < rules["min_profit"]):
+                if market_key == "lzt" and rules["only_profitable"] and (quote.net is None or quote.net < rules["min_profit"]):
                     continue
                 new += int(self.store.remember(alias, {
                     "lot": asdict(lot), "quote": asdict(quote), "interest": quote.interest(rules),
@@ -521,7 +558,7 @@ class Tracker:
         for entry in self.store.pending(alias, rules["alerts"], category=category):
             lot_id = entry["lot"]["id"]
             await bot.send_message(
-                self.owner, self.offer_text(alias, entry), reply_markup=self.offer_buttons(lot_id),
+                self.owner, self.offer_text(alias, entry), reply_markup=self.offer_buttons(alias, lot_id),
                 disable_web_page_preview=True,
             )
             self.store.sent(alias, lot_id)
