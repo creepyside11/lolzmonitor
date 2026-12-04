@@ -4,8 +4,10 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from contextlib import suppress
 from dataclasses import asdict
+from itertools import count
 from pathlib import Path
 from urllib.parse import urlsplit
 from time import monotonic
@@ -25,6 +27,7 @@ from miniapp import start_web
 
 LOG = logging.getLogger("lzt_monitor")
 ROOT = Path(__file__).resolve().parent
+MAX_PROFILES = 10
 
 
 def button(text, data):
@@ -59,7 +62,7 @@ def display_setting(rules, key):
 class Tracker:
     def __init__(self, owner, tokens, store, ai_key, ai_model, web_url):
         self.owner = owner
-        self.tokens = tokens
+        self.tokens = {**tokens, **store.saved_tokens()}
         self.store = store
         self.ai_key = ai_key
         self.ai_model = ai_model
@@ -120,13 +123,13 @@ class Tracker:
             first = (InlineKeyboardButton("Открыть LolzMonitor", web_app=self.web_info),)
             markup = InlineKeyboardMarkup((first, *MENU.inline_keyboard))
         await update.effective_message.reply_text(
-            text, reply_markup=markup, disable_web_page_preview=True,
+            text, reply_markup=markup, disable_web_page_preview=True, do_quote=False,
         )
 
     def selected(self):
         alias = self.store.active()
         if alias is None or alias not in self.tokens:
-            raise MarketError("Выбери профиль в «Профили LZT». Токены берутся из переменных окружения.")
+            raise MarketError("Подключи или выбери профиль в «Профили LZT».")
         return alias
 
     async def command(self, update, context):
@@ -141,6 +144,8 @@ class Tracker:
         self.pending_input = None
         if command == "/start":
             await self.set_web_button(context.bot)
+            if context.args == ["add_lzt"]:
+                action = "add-token"
         await self.dispatch(update, context.bot, action)
 
     async def callback(self, update, context):
@@ -159,6 +164,9 @@ class Tracker:
             await self.reply(update, "Выбери действие в меню.", MENU)
             return
         alias, key = self.pending_input
+        if key == "token":
+            await self.connect_token(update)
+            return
         rules = self.store.get_rules(alias)
         try:
             changed = change_setting(rules, key, update.effective_message.text)
@@ -178,6 +186,9 @@ class Tracker:
                 await self.reply(update, "LZT Market · мониторинг и оценка цен", MENU)
             elif action == "accounts":
                 await self.show_accounts(update)
+            elif action == "add-token":
+                self.pending_input = (None, "token")
+                await self.reply(update, "Пришли API-токен LZT одним сообщением. Отмена — /cancel.")
             elif action.startswith("add:"):
                 alias = action.removeprefix("add:")
                 if alias not in self.tokens:
@@ -229,7 +240,7 @@ class Tracker:
     async def show_accounts(self, update):
         active = self.store.active()
         connected = {row["alias"]: row["label"] for row in self.store.profiles()}
-        rows = []
+        rows = [[button("Добавить по токену", "add-token")]]
         for alias in sorted(self.tokens):
             if alias in connected:
                 prefix = "✓ " if alias == active else ""
@@ -239,8 +250,46 @@ class Tracker:
         rows.append([button("В меню", "menu")])
         text = "Выбери профиль для баланса, настроек и истории."
         if not self.tokens:
-            text = "Добавь API-токен в LZT_TOKEN__MAIN в файле .env и перезапусти бота."
+            text = "Нажми «Добавить по токену», чтобы подключить первый профиль LZT."
         await self.reply(update, text, keyboard(rows))
+
+    async def connect_token(self, update):
+        source = update.effective_message
+        token = re.sub(r"^Bearer\s+", "", source.text.strip(), flags=re.IGNORECASE)
+        deletion_note = ""
+        try:
+            await source.delete()
+        except TelegramError:
+            deletion_note = "\nУдали сообщение с токеном из чата."
+
+        if not re.fullmatch(r"[!-~]{8,512}", token):
+            await self.reply(update, "Нужен API-токен LZT без пробелов. Пришли его ещё раз." + deletion_note)
+            return
+        try:
+            profile = await self.market.get_profile(token)
+            if profile.identity is None:
+                raise MarketError("LZT не вернул имя или ID профиля. Проверь права токена.")
+            alias = self.store.alias_for_identity(profile.identity)
+            if alias is None:
+                alias = next((name for name, known in self.tokens.items() if known == token), None)
+            if alias not in self.tokens and len(self.tokens) >= MAX_PROFILES:
+                raise MarketError(f"Достигнут лимит в {MAX_PROFILES} подключённых профилей.")
+            if alias is None:
+                used = set(self.tokens) | {row["alias"] for row in self.store.profiles()}
+                alias = next(f"LZT_{index}" for index in count(1) if f"LZT_{index}" not in used)
+            self.store.save_token(alias, profile.name, profile.identity, token)
+        except MarketError as exc:
+            await self.reply(update, str(exc) + deletion_note)
+            return
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            LOG.error("Не удалось сохранить токен LZT: %s", type(exc).__name__)
+            await self.reply(update, "Не удалось сохранить профиль. Проверь доступность папки данных." + deletion_note)
+            return
+        self.tokens[alias] = token
+        self.pending_input = None
+        self.next_scan.pop(alias, None)
+        self.last_error.pop(alias, None)
+        await self.reply(update, f"Подключён профиль {profile.name}.\nБаланс: {rub(profile.balance)}" + deletion_note, MENU)
 
     async def show_settings(self, update, alias):
         rules = self.store.get_rules(alias)
@@ -416,8 +465,8 @@ def environment():
         if name.startswith(prefix)
         and re.fullmatch(r"[A-Z0-9_]{1,24}", name.removeprefix(prefix)) and value.strip()
     }
-    if len(tokens) > 10:
-        raise SystemExit("Укажи до 10 профилей LZT на один экземпляр бота.")
+    if len(tokens) > MAX_PROFILES:
+        raise SystemExit(f"Укажи до {MAX_PROFILES} профилей LZT на один экземпляр бота.")
     return token, owner, tokens
 
 

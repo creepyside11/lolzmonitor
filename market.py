@@ -227,6 +227,13 @@ class MarketError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class MarketProfile:
+    name: str
+    balance: int | None
+    identity: str | None
+
+
 class Market:
     def __init__(self, http):
         self.http = http
@@ -255,12 +262,22 @@ class Market:
         return data
 
     async def profile(self, token):
+        profile = await self.get_profile(token)
+        return profile.name, profile.balance
+
+    async def get_profile(self, token):
         data = await self.get(token, "/me")
         user = data.get("user", data.get("profile", data))
         if not isinstance(user, dict):
             raise MarketError("LZT вернул профиль в неизвестном формате.")
         market = user.get("market") if isinstance(user.get("market"), dict) else {}
-        name = short_text(first_value(user, "username", "name"), 64) or "Профиль LZT"
+        username = short_text(user.get("username"), 64)
+        user_id = positive_int(first_value(user, "user_id", "id"))
+        if user_id is not None:
+            identity = f"id:{user_id}"
+        else:
+            identity = f"username:{username.casefold()}" if username else None
+        name = username or short_text(user.get("name"), 64) or "Профиль LZT"
         fields = (
             (user, ("market_balance", "balance", "balance_rub")),
             (market, ("balance", "available")),
@@ -279,7 +296,7 @@ class Market:
         currency = short_text(first_value(user, "balance_currency", "currency")).lower()
         if currency and currency not in RUB_CODES:
             balance = None
-        return name, balance
+        return MarketProfile(name, balance, identity)
 
     async def listings(self, token, country, origins, order):
         query = [("order_by", order), ("currency", "rub"), ("country[]", country.lower())]

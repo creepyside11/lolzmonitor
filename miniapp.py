@@ -142,6 +142,7 @@ class MiniEndpoints:
         active = selected if selected in self.tracker.tokens and selected in labels else None
         return {
             "active": active,
+            "bot_username": getattr(self.bot, "username", None),
             "profiles": profiles,
             "rules": store.get_rules(active) if active else None,
             "offers": store.history(active, limit=30) if active else [],

@@ -1,17 +1,33 @@
 import json
+import logging
+import os
 import sqlite3
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from cryptography.fernet import Fernet, InvalidToken
 
 from market import defaults
 
 
+LOG = logging.getLogger("lzt_monitor")
+
+
 class Store:
     def __init__(self, path):
+        self.key_path = Path(path).with_name("lzt-tokens.key")
+        self.cipher = None
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS profiles (
                 alias TEXT PRIMARY KEY, label TEXT NOT NULL, rules TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS profile_tokens (
+                alias TEXT PRIMARY KEY REFERENCES profiles(alias),
+                identity TEXT NOT NULL UNIQUE,
+                encrypted_token BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS app_state (
                 id INTEGER PRIMARY KEY CHECK(id = 1), active TEXT
@@ -31,22 +47,79 @@ class Store:
         row = self.db.execute("SELECT active FROM app_state WHERE id = 1").fetchone()
         return row["active"] if row else None
 
+    def _select(self, alias):
+        self.db.execute(
+            "INSERT INTO app_state(id, active) VALUES(1, ?) "
+            "ON CONFLICT(id) DO UPDATE SET active = excluded.active",
+            (alias,),
+        )
+
     def select(self, alias):
         with self.db:
-            self.db.execute(
-                "INSERT INTO app_state(id, active) VALUES(1, ?) "
-                "ON CONFLICT(id) DO UPDATE SET active = excluded.active",
-                (alias,),
-            )
+            self._select(alias)
+
+    def _upsert_profile(self, alias, label):
+        self.db.execute(
+            "INSERT INTO profiles VALUES(?, ?, ?) "
+            "ON CONFLICT(alias) DO UPDATE SET label = excluded.label",
+            (alias, label, json.dumps(defaults())),
+        )
+        self._select(alias)
 
     def add(self, alias, label):
         with self.db:
+            self._upsert_profile(alias, label)
+
+    def _token_cipher(self):
+        if self.cipher is not None:
+            return self.cipher
+        try:
+            key = self.key_path.read_bytes()
+        except FileNotFoundError:
+            key = Fernet.generate_key()
+            with NamedTemporaryFile(dir=self.key_path.parent, prefix=".lzt-key-", delete=False) as file:
+                temporary = Path(file.name)
+                try:
+                    file.write(key)
+                    file.flush()
+                    os.fsync(file.fileno())
+                    os.replace(temporary, self.key_path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        self.cipher = Fernet(key)
+        return self.cipher
+
+    def saved_tokens(self):
+        rows = list(self.db.execute("SELECT alias, encrypted_token FROM profile_tokens"))
+        if not rows:
+            return {}
+        try:
+            cipher = self._token_cipher()
+        except (OSError, ValueError):
+            LOG.error("Не удалось открыть ключ шифрования токенов LZT.")
+            return {}
+        tokens = {}
+        for row in rows:
+            try:
+                tokens[row["alias"]] = cipher.decrypt(row["encrypted_token"]).decode("ascii")
+            except (InvalidToken, UnicodeDecodeError):
+                LOG.warning("Токен профиля %s требует повторного подключения.", row["alias"])
+        return tokens
+
+    def alias_for_identity(self, identity):
+        row = self.db.execute("SELECT alias FROM profile_tokens WHERE identity = ?", (identity,)).fetchone()
+        return row["alias"] if row else None
+
+    def save_token(self, alias, label, identity, token):
+        encrypted = self._token_cipher().encrypt(token.encode("ascii"))
+        with self.db:
+            self._upsert_profile(alias, label)
             self.db.execute(
-                "INSERT INTO profiles VALUES(?, ?, ?) "
-                "ON CONFLICT(alias) DO UPDATE SET label = excluded.label",
-                (alias, label, json.dumps(defaults())),
+                "INSERT INTO profile_tokens(alias, identity, encrypted_token) VALUES(?, ?, ?) "
+                "ON CONFLICT(alias) DO UPDATE SET identity = excluded.identity, "
+                "encrypted_token = excluded.encrypted_token",
+                (alias, identity, encrypted),
             )
-            self.select(alias)
 
     def get_rules(self, alias):
         row = self.db.execute("SELECT rules FROM profiles WHERE alias = ?", (alias,)).fetchone()

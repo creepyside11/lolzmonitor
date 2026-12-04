@@ -223,10 +223,10 @@ function profiles() {
     );
     return `<article class="card profile-row"><div class="profile-row-main"><span class="avatar">${esc(profile.alias.slice(0, 2))}</span><div><b>${esc(profile.label || profile.alias)}</b><small>${esc(profile.connected ? profile.alias : "Профиль из настроек запуска")}</small></div></div>${action}</article>`;
   });
-  return `${sectionBanner("Профили LZT", "Выбери профиль для мониторинга, баланса и настроек.", data.active ? button("Обновить баланс", "scan", 'data-action="balance"', "ghost compact") : "")}
-    <div class="profile-list">${rows.join("") || '<div class="card empty">Профилей пока нет. Добавь переменную LZT_TOKEN__MAIN в Bothost и перезапусти бота.</div>'}</div>
-    ${data.active ? `<p class="card side-note">Баланс ${esc(profileLabel())} · <strong>${esc(rub(balance.value))}</strong>${balance.error ? `<br>${esc(balance.error)}` : ""}</p>` : ""}
-    ${isDemo ? '<p class="side-note">В Telegram здесь будут профили из переменных окружения бота.</p>' : ""}`;
+  return `${sectionBanner("Профили LZT", "Выбери профиль для мониторинга, баланса и настроек.", button("Добавить профиль", "plus", 'data-action="add-profile"', "primary compact"))}
+    ${data.active ? `<section class="card profile-row side-note"><p>Баланс ${esc(profileLabel())} · <strong>${esc(rub(balance.value))}</strong>${balance.error ? `<br>${esc(balance.error)}` : ""}</p>${button("Обновить", "scan", 'data-action="balance"', "ghost compact")}</section>` : ""}
+    <div class="profile-list">${rows.join("") || '<div class="card empty">Профилей пока нет. Подключи свой API-токен LZT в чате бота.</div>'}</div>
+    ${isDemo ? '<p class="side-note">В Telegram здесь будут профили, которые ты подключил в боте.</p>' : ""}`;
 }
 
 function render() {
@@ -311,6 +311,13 @@ function showLot(id) {
 async function action(key, target) {
   if (key === "reload") return refresh();
   if (key === "close") return document.querySelector("#detail")?.close();
+  if (key === "add-profile") {
+    const username = data?.bot_username;
+    if (isDemo || !/^[A-Za-z0-9_]{5,32}$/.test(username || "")) {
+      return notice("В чате бота выбери «Профили LZT» → «Добавить по токену».");
+    }
+    return tg.openTelegramLink(`https://t.me/${username}?start=add_lzt`);
+  }
   if (key === "balance") { await loadBalance(); return notice(balance.error || "Баланс обновлён."); }
   if (key === "open") {
     if (isDemo) return notice("Открытие реальных лотов доступно внутри Telegram.");
@@ -469,5 +476,8 @@ if (initData && tg) {
   tg.expand();
   if (tg.isVersionAtLeast?.("6.1")) tg.setHeaderColor("#141412");
   historyTimer = setInterval(syncHistory, 30_000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && view === "profiles") void refresh();
+  });
 }
 void refresh();
